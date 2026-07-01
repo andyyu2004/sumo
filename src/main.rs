@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read};
 use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -8,7 +9,7 @@ use clap::{Parser, ValueEnum};
 use reqwest::StatusCode;
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::header::SET_COOKIE;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 
 /// A tiny CLI for running searches against the Sumo Logic Search Job API.
 ///
@@ -93,6 +94,83 @@ enum Format {
     Raw,
 }
 
+/// Which kind of results to fetch, once `Kind::Auto` has been resolved.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ResultKind {
+    Messages,
+    Records,
+}
+
+// --- Sumo Logic Search Job API model ---------------------------------------
+
+/// A single result row. The API returns every field value as a string.
+type ResultRow = BTreeMap<String, String>;
+
+/// Request body for `POST /search/jobs`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateJobRequest<'a> {
+    query: &'a str,
+    from: &'a str,
+    to: &'a str,
+    time_zone: &'a str,
+}
+
+/// Response body for `POST /search/jobs`.
+#[derive(Debug, Deserialize)]
+struct CreateJobResponse {
+    id: String,
+}
+
+/// Lifecycle state of a search job.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Deserialize)]
+enum JobState {
+    #[serde(rename = "NOT STARTED")]
+    NotStarted,
+    #[serde(rename = "GATHERING RESULTS")]
+    GatheringResults,
+    #[serde(rename = "GATHERING RESULTS FROM SUBQUERIES")]
+    GatheringResultsFromSubqueries,
+    #[serde(rename = "DONE GATHERING RESULTS")]
+    Done,
+    #[serde(rename = "CANCELLED")]
+    Cancelled,
+    #[serde(rename = "FORCE PAUSED")]
+    ForcePaused,
+    /// Any state the API introduces that we don't model yet.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Response body for `GET /search/jobs/{id}`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobStatus {
+    state: JobState,
+    message_count: u64,
+    record_count: u64,
+}
+
+/// A single result item; the API wraps each field map under `map`.
+#[derive(Debug, Deserialize)]
+struct ResultItem {
+    map: ResultRow,
+}
+
+/// Response body for `GET /search/jobs/{id}/messages`.
+#[derive(Debug, Deserialize)]
+struct MessagesResponse {
+    #[serde(default)]
+    messages: Vec<ResultItem>,
+}
+
+/// Response body for `GET /search/jobs/{id}/records`.
+#[derive(Debug, Deserialize)]
+struct RecordsResponse {
+    #[serde(default)]
+    records: Vec<ResultItem>,
+}
+
 fn main() {
     if let Err(err) = run() {
         eprintln!("error: {err:#}");
@@ -145,31 +223,29 @@ fn run() -> Result<()> {
     if let Err(e) = session.delete_job(&job_id) {
         session.log(&format!("warning: failed to delete job: {e:#}"));
     }
-    let (kind, rows) = result?;
+    let rows = result?;
 
-    emit(&rows, kind, cli.format)?;
+    emit(&rows, cli.format)?;
     Ok(())
 }
 
 /// Poll the job to completion and fetch the results.
-fn drive(session: &Session, job_id: &str, cli: &Cli) -> Result<(Kind, Vec<Value>)> {
+fn drive(session: &Session, job_id: &str, cli: &Cli) -> Result<Vec<ResultRow>> {
     let status = session.wait_for_completion(job_id, Duration::from_secs(cli.timeout))?;
-    let message_count = status["messageCount"].as_u64().unwrap_or(0);
-    let record_count = status["recordCount"].as_u64().unwrap_or(0);
     session.log(&format!(
-        "done: {message_count} messages, {record_count} records"
+        "done: {} messages, {} records",
+        status.message_count, status.record_count
     ));
 
     let kind = match cli.kind {
-        Kind::Messages => Kind::Messages,
-        Kind::Records => Kind::Records,
+        Kind::Messages => ResultKind::Messages,
+        Kind::Records => ResultKind::Records,
         // Aggregate queries produce records; a bare search produces messages.
-        Kind::Auto if record_count > 0 => Kind::Records,
-        Kind::Auto => Kind::Messages,
+        Kind::Auto if status.record_count > 0 => ResultKind::Records,
+        Kind::Auto => ResultKind::Messages,
     };
 
-    let rows = session.fetch(job_id, kind, cli.limit)?;
-    Ok((kind, rows))
+    session.fetch(job_id, kind, cli.limit)
 }
 
 struct Session {
@@ -243,12 +319,12 @@ impl Session {
     }
 
     fn create_job(&self, query: &str, from: &str, to: &str, tz: &str) -> Result<String> {
-        let body = json!({
-            "query": query,
-            "from": from,
-            "to": to,
-            "timeZone": tz,
-        });
+        let body = CreateJobRequest {
+            query,
+            from,
+            to,
+            time_zone: tz,
+        };
 
         let resp = self.send(
             self.client
@@ -257,14 +333,11 @@ impl Session {
                 .json(&body),
             "create search job",
         )?;
-        let v: Value = resp.json().context("invalid create-job response")?;
-        v["id"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| anyhow!("create-job response missing job id: {v}"))
+        let created: CreateJobResponse = resp.json().context("invalid create-job response")?;
+        Ok(created.id)
     }
 
-    fn wait_for_completion(&self, job_id: &str, timeout: Duration) -> Result<Value> {
+    fn wait_for_completion(&self, job_id: &str, timeout: Duration) -> Result<JobStatus> {
         let deadline = SystemTime::now() + timeout;
         let mut delay = Duration::from_millis(300);
         loop {
@@ -272,20 +345,22 @@ impl Session {
                 self.client.get(self.url(&format!("/{job_id}"))),
                 "poll search job",
             )?;
-            let status: Value = resp.json().context("invalid job-status response")?;
+            let status: JobStatus = resp.json().context("invalid job-status response")?;
 
-            let state = status["state"].as_str().unwrap_or("");
-            self.log(&format!("state: {state}"));
-            match state {
-                "DONE GATHERING RESULTS" => return Ok(status),
-                "CANCELLED" | "FORCE PAUSED" => {
-                    bail!("search job ended in state: {state}");
+            self.log(&format!("state: {:?}", status.state));
+            match status.state {
+                JobState::Done => return Ok(status),
+                JobState::Cancelled | JobState::ForcePaused => {
+                    bail!("search job ended in state: {:?}", status.state);
                 }
                 _ => {}
             }
 
             if SystemTime::now() >= deadline {
-                bail!("timed out waiting for search job (last state: {state})");
+                bail!(
+                    "timed out waiting for search job (last state: {:?})",
+                    status.state
+                );
             }
             sleep(delay);
             // Gentle backoff, capped, to avoid hammering the API on long jobs.
@@ -293,13 +368,13 @@ impl Session {
         }
     }
 
-    fn fetch(&self, job_id: &str, kind: Kind, limit: usize) -> Result<Vec<Value>> {
-        let (path, field) = match kind {
-            Kind::Records => ("records", "records"),
-            _ => ("messages", "messages"),
+    fn fetch(&self, job_id: &str, kind: ResultKind, limit: usize) -> Result<Vec<ResultRow>> {
+        let path = match kind {
+            ResultKind::Records => "records",
+            ResultKind::Messages => "messages",
         };
 
-        let mut out = Vec::new();
+        let mut out: Vec<ResultRow> = Vec::new();
         let mut offset = 0usize;
         while out.len() < limit {
             // The API caps a single page at 10,000; stay well under and respect --limit.
@@ -309,20 +384,25 @@ impl Session {
                     .get(self.url(&format!("/{job_id}/{path}?offset={offset}&limit={want}"))),
                 &format!("fetch {path}"),
             )?;
-            let page: Value = resp.json().context("invalid results response")?;
 
-            let items = page[field].as_array().cloned().unwrap_or_default();
+            // Each item is `{"map": {...}}`; unwrap to the map for cleaner output.
+            let items: Vec<ResultItem> = match kind {
+                ResultKind::Records => {
+                    resp.json::<RecordsResponse>()
+                        .context("invalid records response")?
+                        .records
+                }
+                ResultKind::Messages => {
+                    resp.json::<MessagesResponse>()
+                        .context("invalid messages response")?
+                        .messages
+                }
+            };
             if items.is_empty() {
                 break;
             }
             let n = items.len();
-            // Each item is `{"map": {...}}`; unwrap to the map for cleaner output.
-            for item in items {
-                match item.get("map") {
-                    Some(m) => out.push(m.clone()),
-                    None => out.push(item),
-                }
-            }
+            out.extend(items.into_iter().map(|item| item.map));
             offset += n;
             if n < want {
                 break;
@@ -341,7 +421,7 @@ impl Session {
     }
 }
 
-fn emit(rows: &[Value], kind: Kind, format: Format) -> Result<()> {
+fn emit(rows: &[ResultRow], format: Format) -> Result<()> {
     match format {
         Format::Json => {
             println!("{}", serde_json::to_string_pretty(rows)?);
@@ -353,16 +433,14 @@ fn emit(rows: &[Value], kind: Kind, format: Format) -> Result<()> {
         }
         Format::Raw => {
             for row in rows {
-                if let Some(raw) = row.get("_raw").and_then(Value::as_str) {
-                    println!("{raw}");
-                } else {
+                match row.get("_raw") {
+                    Some(raw) => println!("{raw}"),
                     // Records have no _raw; fall back to compact JSON.
-                    println!("{}", serde_json::to_string(row)?);
+                    None => println!("{}", serde_json::to_string(row)?),
                 }
             }
         }
     }
-    let _ = kind;
     Ok(())
 }
 
