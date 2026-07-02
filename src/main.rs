@@ -20,7 +20,11 @@ use serde::{Deserialize, Serialize};
 ///   SUMO_ACCESS_KEY   (or --access-key)
 ///   SUMO_ENDPOINT     (or --endpoint, default: https://api.de.sumologic.com)
 #[derive(Parser, Debug)]
-#[command(name = "sumo", version, about = "Query Sumo Logic from the command line")]
+#[command(
+    name = "sumo",
+    version,
+    about = "Query Sumo Logic from the command line"
+)]
 struct Cli {
     /// The search query. If omitted, the query is read from stdin.
     query: Option<String>,
@@ -48,8 +52,8 @@ struct Cli {
     kind: Kind,
 
     /// Output format.
-    #[arg(long, value_enum, default_value_t = Format::Json)]
-    format: Format,
+    #[arg(short, long, value_enum, default_value_t = OutputFormat::Json)]
+    output: OutputFormat,
 
     /// Sumo Logic API base URL (deployment specific). Note: this is the API
     /// host (api.<deployment>.sumologic.com), not the web-UI/org host.
@@ -85,7 +89,7 @@ enum Kind {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-enum Format {
+enum OutputFormat {
     /// Pretty-printed JSON array of result maps.
     Json,
     /// One JSON object per line.
@@ -225,7 +229,7 @@ fn run() -> Result<()> {
     }
     let rows = result?;
 
-    emit(&rows, cli.format)?;
+    emit(&rows, cli.output)?;
     Ok(())
 }
 
@@ -421,17 +425,17 @@ impl Session {
     }
 }
 
-fn emit(rows: &[ResultRow], format: Format) -> Result<()> {
+fn emit(rows: &[ResultRow], format: OutputFormat) -> Result<()> {
     match format {
-        Format::Json => {
+        OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(rows)?);
         }
-        Format::Jsonl => {
+        OutputFormat::Jsonl => {
             for row in rows {
                 println!("{}", serde_json::to_string(row)?);
             }
         }
-        Format::Raw => {
+        OutputFormat::Raw => {
             for row in rows {
                 match row.get("_raw") {
                     Some(raw) => println!("{raw}"),
