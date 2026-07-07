@@ -1,0 +1,50 @@
+//! Time-range and duration parsing shared by both subcommands.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, anyhow, bail};
+
+pub fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// Turn a user-supplied time into a value the Sumo API accepts.
+///
+/// - "now" resolves to the current time.
+/// - A leading "-" is a relative offset (e.g. "-15m", "-2h", "-1d", "-30s").
+/// - Anything else is passed through unchanged (epoch millis or ISO-8601).
+pub fn parse_time(input: &str, now_ms: u128) -> Result<String> {
+    let s = input.trim();
+    if s.eq_ignore_ascii_case("now") {
+        return Ok(now_ms.to_string());
+    }
+    if let Some(rel) = s.strip_prefix('-') {
+        let ms = parse_duration_ms(rel)?;
+        let t = now_ms.saturating_sub(ms);
+        return Ok(t.to_string());
+    }
+    Ok(s.to_string())
+}
+
+/// Parse a simple duration like "15m", "2h", "1d", "30s" into milliseconds.
+pub fn parse_duration_ms(s: &str) -> Result<u128> {
+    let s = s.trim();
+    let (num, unit) = s.split_at(
+        s.find(|c: char| !c.is_ascii_digit())
+            .ok_or_else(|| anyhow!("duration '{s}' is missing a unit (s/m/h/d)"))?,
+    );
+    let n: u128 = num
+        .parse()
+        .with_context(|| format!("invalid duration number in '{s}'"))?;
+    let mult = match unit {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        other => bail!("unknown duration unit '{other}' (use s/m/h/d)"),
+    };
+    Ok(n * mult)
+}

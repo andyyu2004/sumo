@@ -71,20 +71,68 @@ message's `_raw` field.
 
 ### `sumo metrics` options
 
+`sumo metrics` takes a **PromQL** query and transpiles it to Sumo's
+[metrics query syntax](https://www.sumologic.com/help/docs/metrics/metrics-queries/metrics-explorer/)
+(`metric=... | rate | sum`) — PromQL is the only interface.
+
 | Option              | Description                                                        |
 | ------------------- | ------------------------------------------------------------------ |
-| `-r, --row <Q>`     | A metrics query row (repeatable).                                  |
-| `-q, --quantization <D>` | Time-bucket size (`15s`, `1m`, `5m`). Default `1m`.           |
-| `--rollup <R>`      | Rollup: `avg` (default), `sum`, `min`, `max`, `count`.             |
+| `--explain`         | Print the translated Sumo rows (with quantization) without running them. |
+| `--rollup <R>`      | Rollup used when quantizing: `avg` (default), `sum`, `min`, `max`, `count`. |
 
-`sumo metrics` uses Sumo's [metrics query syntax](https://www.sumologic.com/help/docs/metrics/metrics-queries/metrics-explorer/)
-(`metric=... | rate | sum`), not log search. Each `--row` becomes a query row
-assigned an id `A`, `B`, `C`… in order; a positional query passed alongside
-`--row` flags is the final **join/formula** row that can reference the earlier
-ids (e.g. `#A / #B`). Results are flattened to one JSON row per data point,
+Vector expressions become query rows (`A`, `B`, `C`… — one per selector) and
+the surrounding arithmetic/comparisons become a **join/formula** row referencing
+them (e.g. `#A / #B`). Results are flattened to one JSON row per data point,
 tagged with `rowId`, the metric name, and each dimension. Because the Metrics
 Query API's response schema isn't fully published, `-o raw` dumps the verbatim
-JSON response for inspection.
+JSON response for inspection. Use `--explain` to preview the translation without
+hitting the API (no credentials needed):
+
+```sh
+$ sumo metrics --explain \
+    'sum by (pod)(rate(container_cpu_cfs_throttled_periods_total[5m]))
+     / sum by (pod)(rate(container_cpu_cfs_periods_total[5m])) * 100 > 15'
+A = metric=container_cpu_cfs_throttled_periods_total | quantize to 5m | rate | sum by pod
+B = metric=container_cpu_cfs_periods_total | quantize to 5m | rate | sum by pod
+C = (#A / #B) * 100 along pod | where _value > 15
+```
+
+Each line pastes straight into a row in the Metrics Explorer.
+
+- **`quantize to <interval>`** is placed **immediately after the selector**,
+  where the UI requires it — put it anywhere else and the UI silently applies a
+  default `quantize to 5s using avg` first, then re-quantizes on top. (The
+  Metrics Query API *rejects* the operator in the query string, so when the CLI
+  executes a query itself it sends the bucket size as a request field instead;
+  `--explain` is the UI-flavored rendering.)
+- **`along <dims>`** is Sumo's label-matched join, the equivalent of PromQL's
+  implicit `on (...)` matching. Without it, `#A / #B` cross-joins every series in
+  A with every series in B (throttled-of-pod-X ÷ periods-of-pod-Y) — 50,000
+  meaningless series. The join dimensions come from the `by (...)` grouping (or
+  an explicit `on (...)`).
+
+**Supported:** vector selectors (`=`, `!=` matchers), `rate`/`irate` →
+`| rate`, `increase`/`delta` → `| delta`, `sum`/`avg`/`min`/`max`/`count` with
+`by (...)`, arithmetic (`+ - * / % ^`), comparison against a scalar →
+`| where _value <op> N`, and vector÷vector joins **when both sides share join
+dimensions** — via `by (...)` on both, or an explicit `on (...)` — rendered as
+`along`.
+
+**Not supported (rejected with an error):** regex matchers (`=~`, `!~`),
+`without (...)`, `ignoring (...)`, `offset`, the `@` modifier,
+`group_left`/`group_right` many-to-one matching, other functions, subqueries,
+comparisons between two series, and vector÷vector **without** shared join
+dimensions (it would cross-join, so aggregate `by (...)` or add `on (...)`
+first). These all silently change results otherwise, so the transpiler refuses
+rather than guess.
+
+**Range windows set the bucket size.** Sumo has no per-query window — bucket
+size is a per-row request knob — so a PromQL range like `[5m]` becomes that
+row's quantization: `rate(foo[5m])` → `metric=foo | rate` quantized to 5m. Each
+row keeps its own range, and a join row inherits the leaves' size when they
+agree. A rangeless selector (e.g. `up`) defaults to `1m`. It's still an
+approximation — PromQL's sliding window isn't Sumo's fixed buckets — so always
+sanity-check with `--explain`.
 
 ## Examples
 
@@ -102,14 +150,13 @@ sumo logs 'error | limit 50' -o jsonl | jq .
 # Explicit absolute time range
 sumo logs '*' --from 2026-07-01T00:00:00 --to 2026-07-01T01:00:00 --tz UTC
 
-# Single metrics query
-sumo metrics 'metric=CPU_Idle | avg' --from -1h -q 1m
+# Single metrics query (PromQL)
+sumo metrics 'avg(rate(CPU_Idle[1m]))' --from -1h
 
-# Percentage of CFS periods throttled: rate each counter, then divide the rows
+# Percentage of CFS periods throttled, filtered to > 0.01
 sumo metrics --from -1h \
-  -r 'metric=container_cpu_cfs_throttled_periods_total | rate | sum by pod' \
-  -r 'metric=container_cpu_cfs_periods_total | rate | sum by pod' \
-  '(#A / #B) * 100 | where _value > 0.01'
+  'sum by (pod)(rate(container_cpu_cfs_throttled_periods_total[5m]))
+   / sum by (pod)(rate(container_cpu_cfs_periods_total[5m])) * 100 > 0.01'
 ```
 
 ### Pulling the key from `pass`
