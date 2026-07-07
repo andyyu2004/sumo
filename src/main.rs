@@ -5,30 +5,39 @@ use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{Parser, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use reqwest::StatusCode;
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::header::SET_COOKIE;
 use serde::{Deserialize, Serialize};
 
-/// A tiny CLI for running searches against the Sumo Logic Search Job API.
+/// A tiny CLI for querying Sumo Logic from the command line.
 ///
-/// The query can be passed as an argument or piped in on stdin. Credentials and
-/// the API endpoint are read from flags or environment variables:
+/// `sumo logs` runs a log search (Search Job API); `sumo metrics` runs a
+/// metrics query (Metrics Query API). Both read credentials and the API
+/// endpoint from flags or environment variables:
 ///
 ///   SUMO_ACCESS_ID    (or --access-id)
 ///   SUMO_ACCESS_KEY   (or --access-key)
 ///   SUMO_ENDPOINT     (or --endpoint, default: https://api.de.sumologic.com)
 #[derive(Parser, Debug)]
-#[command(
-    name = "sumo",
-    version,
-    about = "Query Sumo Logic from the command line"
-)]
+#[command(name = "sumo", version, about = "Query Sumo Logic from the command line")]
 struct Cli {
-    /// The search query. If omitted, the query is read from stdin.
-    query: Option<String>,
+    #[command(subcommand)]
+    command: Command,
+}
 
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Run a log search against the Search Job API.
+    Logs(LogsArgs),
+    /// Run a metrics query against the Metrics Query API.
+    Metrics(MetricsArgs),
+}
+
+/// Flags shared by every subcommand.
+#[derive(Args, Debug)]
+struct Common {
     /// Start of the time range. Accepts a relative offset (e.g. -15m, -2h, -1d),
     /// an epoch-millis value, or an ISO-8601 timestamp.
     #[arg(short, long, default_value = "-15m", allow_hyphen_values = true)]
@@ -42,14 +51,9 @@ struct Cli {
     #[arg(long, default_value = "UTC")]
     tz: String,
 
-    /// Maximum number of messages/records to fetch.
+    /// Maximum number of rows to fetch.
     #[arg(short, long, default_value_t = 100)]
     limit: usize,
-
-    /// Force fetching raw messages or aggregate records. Defaults to auto:
-    /// records if the query aggregates, otherwise raw messages.
-    #[arg(long, value_enum, default_value_t = Kind::Auto)]
-    kind: Kind,
 
     /// Output format.
     #[arg(short, long, value_enum, default_value_t = OutputFormat::Json)]
@@ -72,13 +76,51 @@ struct Cli {
     #[arg(long, env = "SUMO_ACCESS_KEY", hide_env_values = true)]
     access_key: Option<String>,
 
+    /// Print progress to stderr.
+    #[arg(short, long)]
+    verbose: bool,
+}
+
+#[derive(Args, Debug)]
+struct LogsArgs {
+    /// The search query. If omitted, the query is read from stdin.
+    query: Option<String>,
+
+    /// Force fetching raw messages or aggregate records. Defaults to auto:
+    /// records if the query aggregates, otherwise raw messages.
+    #[arg(long, value_enum, default_value_t = Kind::Auto)]
+    kind: Kind,
+
     /// How long to wait for the search job to finish, in seconds.
     #[arg(long, default_value_t = 120)]
     timeout: u64,
 
-    /// Print progress to stderr.
-    #[arg(short, long)]
-    verbose: bool,
+    #[command(flatten)]
+    common: Common,
+}
+
+#[derive(Args, Debug)]
+struct MetricsArgs {
+    /// A single metrics query, or — alongside --row flags — the final
+    /// join/formula row referencing the earlier ids, e.g. `#A / #B`. If omitted
+    /// with no --row flags, a single query is read from stdin.
+    query: Option<String>,
+
+    /// A metrics query row (repeatable). Rows are assigned ids A, B, C… in order;
+    /// e.g. `-r 'metric=x | rate' -r 'metric=y | rate' '#A / #B'`.
+    #[arg(short = 'r', long = "row")]
+    rows: Vec<String>,
+
+    /// Quantization (time-bucket) size: s/m/h/d, e.g. 15s, 1m, 5m.
+    #[arg(short = 'q', long, default_value = "1m")]
+    quantization: String,
+
+    /// Rollup used when quantizing metrics.
+    #[arg(long, value_enum, default_value_t = Rollup::Avg)]
+    rollup: Rollup,
+
+    #[command(flatten)]
+    common: Common,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -103,6 +145,29 @@ enum OutputFormat {
 enum ResultKind {
     Messages,
     Records,
+}
+
+/// Rollup type applied when quantizing metrics into time buckets.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum Rollup {
+    Avg,
+    Sum,
+    Min,
+    Max,
+    Count,
+}
+
+impl Rollup {
+    /// The spelling the Metrics Query API expects.
+    fn as_api_str(self) -> &'static str {
+        match self {
+            Rollup::Avg => "Avg",
+            Rollup::Sum => "Sum",
+            Rollup::Min => "Min",
+            Rollup::Max => "Max",
+            Rollup::Count => "Count",
+        }
+    }
 }
 
 // --- Sumo Logic Search Job API model ---------------------------------------
@@ -175,6 +240,80 @@ struct RecordsResponse {
     records: Vec<ResultItem>,
 }
 
+// --- Sumo Logic Metrics Query API model ------------------------------------
+
+/// Request body for `POST /api/v1/metricsQueries`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MetricsRequest {
+    queries: Vec<MetricsRow>,
+    time_range: TimeRange,
+}
+
+/// A single query row. Each row is aggregated independently; a row's `query`
+/// may reference earlier rows by id (e.g. `#A / #B`) to combine them.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MetricsRow {
+    row_id: String,
+    query: String,
+    /// Bucket size in milliseconds.
+    quantization: u64,
+    rollup: &'static str,
+}
+
+/// A `BeginBoundedTimeRange` with epoch/ISO boundaries.
+#[derive(Debug, Serialize)]
+struct TimeRange {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    from: TimeBoundary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to: Option<TimeBoundary>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TimeBoundary {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    epoch_millis: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    iso8601_time: Option<String>,
+}
+
+impl TimeRange {
+    fn begin_bounded(from: &str, to: &str) -> Self {
+        TimeRange {
+            kind: "BeginBoundedTimeRange",
+            from: TimeBoundary::from_time(from),
+            to: Some(TimeBoundary::from_time(to)),
+        }
+    }
+}
+
+impl TimeBoundary {
+    /// Epoch-millis strings become an epoch boundary; anything else (an
+    /// ISO-8601 timestamp) becomes an ISO boundary.
+    fn from_time(t: &str) -> Self {
+        let s = t.trim();
+        if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+            TimeBoundary {
+                kind: "EpochTimeRangeBoundary",
+                epoch_millis: s.parse().ok(),
+                iso8601_time: None,
+            }
+        } else {
+            TimeBoundary {
+                kind: "Iso8601TimeRangeBoundary",
+                epoch_millis: None,
+                iso8601_time: Some(s.to_string()),
+            }
+        }
+    }
+}
+
 fn main() {
     if let Err(err) = run() {
         eprintln!("error: {err:#}");
@@ -184,25 +323,27 @@ fn main() {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
-
-    let query = resolve_query(&cli)?;
-    if query.trim().is_empty() {
-        bail!("empty query");
+    match cli.command {
+        Command::Logs(args) => run_logs(args),
+        Command::Metrics(args) => run_metrics(args),
     }
+}
 
-    let access_id = cli
+/// Build the HTTP session and resolve the time range from the shared flags.
+fn setup(common: &Common) -> Result<(Session, String, String)> {
+    let access_id = common
         .access_id
         .clone()
         .ok_or_else(|| anyhow!("missing access ID: set --access-id or $SUMO_ACCESS_ID"))?;
-    let access_key = cli
+    let access_key = common
         .access_key
         .clone()
         .ok_or_else(|| anyhow!("missing access key: set --access-key or $SUMO_ACCESS_KEY"))?;
 
-    let base = cli.endpoint.trim_end_matches('/').to_string();
+    let base = common.endpoint.trim_end_matches('/').to_string();
     let now_ms = now_ms();
-    let from = parse_time(&cli.from, now_ms).context("invalid --from")?;
-    let to = parse_time(&cli.to, now_ms).context("invalid --to")?;
+    let from = parse_time(&common.from, now_ms).context("invalid --from")?;
+    let to = parse_time(&common.to, now_ms).context("invalid --to")?;
 
     let session = Session {
         client: Client::builder()
@@ -213,35 +354,123 @@ fn run() -> Result<()> {
         access_id,
         access_key,
         cookies: RefCell::new(String::new()),
-        verbose: cli.verbose,
+        verbose: common.verbose,
     };
+    session.log(&format!("time range: {from} -> {to} ({})", common.tz));
+    Ok((session, from, to))
+}
 
+/// Run a log search: create a job, poll it, fetch messages/records.
+fn run_logs(args: LogsArgs) -> Result<()> {
+    let (session, from, to) = setup(&args.common)?;
+
+    let query = resolve_query(&args.query)?;
+    if query.trim().is_empty() {
+        bail!("empty query");
+    }
     session.log(&format!("query: {}", query.trim()));
-    session.log(&format!("time range: {from} -> {to} ({})", cli.tz));
 
-    let job_id = session.create_job(&query, &from, &to, &cli.tz)?;
+    let job_id = session.create_job(&query, &from, &to, &args.common.tz)?;
     session.log(&format!("job id: {job_id}"));
 
     // Ensure we always try to clean up the job, even on error.
-    let result = drive(&session, &job_id, &cli);
+    let result = drive(&session, &job_id, &args);
     if let Err(e) = session.delete_job(&job_id) {
         session.log(&format!("warning: failed to delete job: {e:#}"));
     }
     let rows = result?;
 
-    emit(&rows, cli.output)?;
+    emit(&rows, args.common.output)?;
     Ok(())
 }
 
+/// Run a metrics query: a single synchronous POST, then flatten the time series.
+fn run_metrics(args: MetricsArgs) -> Result<()> {
+    let (session, from, to) = setup(&args.common)?;
+    let quantization =
+        parse_duration_ms(&args.quantization).context("invalid --quantization")? as u64;
+
+    let mut queries: Vec<MetricsRow> = Vec::new();
+
+    for row in &args.rows {
+        push_row(&mut queries, row, quantization, args.rollup)?;
+    }
+    // A positional query is a standalone row (single-row mode) or, alongside
+    // --row flags, the final join/formula row referencing the earlier ids.
+    match &args.query {
+        Some(q) => push_row(&mut queries, q, quantization, args.rollup)?,
+        // No positional and no --row: allow a single query piped on stdin.
+        None if queries.is_empty() && !std::io::stdin().is_terminal() => {
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .context("failed to read query from stdin")?;
+            push_row(&mut queries, &buf, quantization, args.rollup)?;
+        }
+        None => {}
+    }
+    if queries.is_empty() {
+        bail!("no metrics query: pass one as an argument, via --row, or on stdin");
+    }
+
+    for row in &queries {
+        session.log(&format!("row {}: {}", row.row_id, row.query));
+    }
+
+    let body = MetricsRequest {
+        queries,
+        time_range: TimeRange::begin_bounded(&from, &to),
+    };
+    let value = session.metrics_query(&body)?;
+
+    // The full response schema isn't published, so `raw` dumps it verbatim for
+    // inspection while json/jsonl flatten each point into a row.
+    if args.common.output == OutputFormat::Raw {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+
+    let rows = flatten_metrics(&value, args.common.limit);
+    if rows.is_empty() {
+        session.log("no series parsed from response; try --output raw to inspect it");
+    }
+    emit(&rows, args.common.output)?;
+    Ok(())
+}
+
+/// Append a metrics query row, skipping blank input and assigning the next id.
+fn push_row(queries: &mut Vec<MetricsRow>, query: &str, quantization: u64, rollup: Rollup) -> Result<()> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(());
+    }
+    queries.push(MetricsRow {
+        row_id: row_id(queries.len())?,
+        query: query.to_string(),
+        quantization,
+        rollup: rollup.as_api_str(),
+    });
+    Ok(())
+}
+
+/// Row ids are single letters A..Z, assigned in order.
+fn row_id(index: usize) -> Result<String> {
+    if index < 26 {
+        Ok(((b'A' + index as u8) as char).to_string())
+    } else {
+        bail!("too many metrics rows (max 26)")
+    }
+}
+
 /// Poll the job to completion and fetch the results.
-fn drive(session: &Session, job_id: &str, cli: &Cli) -> Result<Vec<ResultRow>> {
-    let status = session.wait_for_completion(job_id, Duration::from_secs(cli.timeout))?;
+fn drive(session: &Session, job_id: &str, args: &LogsArgs) -> Result<Vec<ResultRow>> {
+    let status = session.wait_for_completion(job_id, Duration::from_secs(args.timeout))?;
     session.log(&format!(
         "done: {} messages, {} records",
         status.message_count, status.record_count
     ));
 
-    let kind = match cli.kind {
+    let kind = match args.kind {
         Kind::Messages => ResultKind::Messages,
         Kind::Records => ResultKind::Records,
         // Aggregate queries produce records; a bare search produces messages.
@@ -249,7 +478,7 @@ fn drive(session: &Session, job_id: &str, cli: &Cli) -> Result<Vec<ResultRow>> {
         Kind::Auto => ResultKind::Messages,
     };
 
-    session.fetch(job_id, kind, cli.limit)
+    session.fetch(job_id, kind, args.common.limit)
 }
 
 struct Session {
@@ -423,6 +652,117 @@ impl Session {
         )?;
         Ok(())
     }
+
+    /// Run a synchronous metrics query and return the parsed JSON response.
+    fn metrics_query(&self, body: &MetricsRequest) -> Result<serde_json::Value> {
+        let url = format!("{}/api/v1/metricsQueries", self.base);
+        let resp = self.send(
+            self.client
+                .post(url)
+                .header("Content-Type", "application/json")
+                .json(body),
+            "run metrics query",
+        )?;
+        resp.json().context("invalid metrics-query response")
+    }
+}
+
+/// Flatten a metrics-query response into one row per (series, data point).
+///
+/// The response schema isn't published in full and differs across deployments,
+/// so this probes the known shapes defensively: `response[]`/`queryResult[]`
+/// rows, `results[]`/`timeSeriesList.timeSeries[]` series, `metric`/
+/// `metricDefinition` dimensions, and `datapoints`/`points` value arrays.
+fn flatten_metrics(value: &serde_json::Value, limit: usize) -> Vec<ResultRow> {
+    use serde_json::Value;
+
+    let mut out: Vec<ResultRow> = Vec::new();
+    let rows = value
+        .get("response")
+        .or_else(|| value.get("queryResult"))
+        .and_then(Value::as_array);
+    let Some(rows) = rows else {
+        return out;
+    };
+
+    for row in rows {
+        let row_id = row.get("rowId").and_then(Value::as_str).unwrap_or("");
+        let series = row
+            .get("results")
+            .and_then(Value::as_array)
+            .or_else(|| {
+                row.get("timeSeriesList")
+                    .and_then(|t| t.get("timeSeries"))
+                    .and_then(Value::as_array)
+            })
+            .cloned()
+            .unwrap_or_default();
+
+        for s in &series {
+            // Common columns for every point in this series: row id, metric
+            // name, and each dimension as its own key.
+            let mut base = ResultRow::new();
+            if !row_id.is_empty() {
+                base.insert("rowId".to_string(), row_id.to_string());
+            }
+            if let Some(metric) = s.get("metric").or_else(|| s.get("metricDefinition")) {
+                if let Some(name) = metric.get("metric").and_then(Value::as_str) {
+                    base.insert("metric".to_string(), name.to_string());
+                }
+                if let Some(dims) = metric.get("dimensions").and_then(Value::as_array) {
+                    for d in dims {
+                        if let (Some(k), Some(v)) = (
+                            d.get("key").and_then(Value::as_str),
+                            d.get("value").and_then(Value::as_str),
+                        ) {
+                            base.insert(k.to_string(), v.to_string());
+                        }
+                    }
+                }
+            }
+
+            let points = s.get("datapoints").or_else(|| s.get("points"));
+            let timestamps = points
+                .and_then(|p| p.get("timestamp").or_else(|| p.get("timestamps")))
+                .map(num_array)
+                .unwrap_or_default();
+            let values = points
+                .and_then(|p| p.get("value").or_else(|| p.get("values")))
+                .map(num_array)
+                .unwrap_or_default();
+
+            for (ts, val) in timestamps.iter().zip(values.iter()) {
+                let mut r = base.clone();
+                r.insert("timestamp".to_string(), ts.clone());
+                r.insert("value".to_string(), val.clone());
+                out.push(r);
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Render a JSON array of numbers as strings, matching the string-typed rows
+/// the rest of the tool emits. Non-numeric entries fall back to their JSON.
+fn num_array(v: &serde_json::Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .map(|n| {
+                    if let Some(i) = n.as_i64() {
+                        i.to_string()
+                    } else if let Some(f) = n.as_f64() {
+                        f.to_string()
+                    } else {
+                        n.to_string()
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn emit(rows: &[ResultRow], format: OutputFormat) -> Result<()> {
@@ -449,8 +789,8 @@ fn emit(rows: &[ResultRow], format: OutputFormat) -> Result<()> {
 }
 
 /// Read the query from the argument, or from stdin if none was given.
-fn resolve_query(cli: &Cli) -> Result<String> {
-    if let Some(q) = &cli.query {
+fn resolve_query(query: &Option<String>) -> Result<String> {
+    if let Some(q) = query {
         return Ok(q.clone());
     }
     if std::io::stdin().is_terminal() {
