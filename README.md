@@ -54,7 +54,7 @@ Commands:
 | `-t, --to <T>`      | End of range: same formats plus `now`. Default `now`.              |
 | `--tz <TZ>`         | IANA time zone for the range. Default `UTC`.                       |
 | `-l, --limit <N>`   | Max rows to fetch. Default `100`.                                  |
-| `-o, --output <F>`  | `json` (default, pretty array), `jsonl`, or `raw`.                 |
+| `-o, --output <F>`  | `json` (default, pretty array), `jsonl`, `raw`, or `csv`.          |
 | `--endpoint <URL>`  | API host. Default `https://api.de.sumologic.com`.                  |
 | `-v, --verbose`     | Print progress to stderr.                                          |
 
@@ -78,6 +78,7 @@ message's `_raw` field.
 | Option              | Description                                                        |
 | ------------------- | ------------------------------------------------------------------ |
 | `--explain`         | Print the translated Sumo rows (with quantization) without running them. |
+| `--top <N>`         | Keep only the N series with the highest peak value (charts have many series). |
 | `--rollup <R>`      | Rollup used when quantizing: `avg` (default), `sum`, `min`, `max`, `count`. |
 
 Vector expressions become query rows (`A`, `B`, `C`… — one per selector) and
@@ -133,6 +134,35 @@ row keeps its own range, and a join row inherits the leaves' size when they
 agree. A rangeless selector (e.g. `up`) defaults to `1m`. It's still an
 approximation — PromQL's sliding window isn't Sumo's fixed buckets — so always
 sanity-check with `--explain`.
+
+### Charting (`-o csv`)
+
+`-o csv` emits a **wide** time-series table — a `timestamp` column plus one
+column per series — which pipes straight into a plotter. It doesn't render
+charts itself; it hands off to whatever you already use. [YouPlot](https://github.com/red-data-tools/YouPlot)
+(`uplot`) draws them in the terminal:
+
+```sh
+sumo metrics --top 8 \
+  'sum by (pod)(rate(container_cpu_cfs_throttled_periods_total[5m]))
+   / sum by (pod)(rate(container_cpu_cfs_periods_total[5m])) * 100' \
+  --from -3h -o csv \
+  | uplot lines --fmt xyy -H -d, -t 'throttle % by pod'
+```
+
+- `--fmt xyy` tells `uplot` the layout: first column is the shared x, each
+  following column is a series. `-H` uses the header row for legend labels.
+- Series are labelled by only the dimensions that *differ* between them (so a
+  per-pod query labels each line by its pod). Labels are comma-free so `uplot`'s
+  delimiter splitting doesn't trip on them.
+- The `timestamp` column is epoch milliseconds. Same CSV feeds gnuplot,
+  spreadsheets, pandas, etc.
+
+**Use `--top N`** — metrics queries routinely produce hundreds of series (one
+per pod, and pods churn), which is unreadable. `--top` keeps the N with the
+highest peak value and prints a note to stderr about how many were hidden.
+
+`sumo logs -o csv` instead emits a flat table (union of fields as columns).
 
 ## Examples
 

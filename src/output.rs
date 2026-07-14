@@ -28,6 +28,34 @@ pub fn emit(rows: &[ResultRow], format: OutputFormat) -> Result<()> {
                 }
             }
         }
+        OutputFormat::Csv => flat_csv(rows)?,
     }
+    Ok(())
+}
+
+/// A flat CSV: the union of all row keys becomes the header, one line per row.
+/// Used for logs; metrics render a wide time-series CSV of their own instead.
+fn flat_csv(rows: &[ResultRow]) -> Result<()> {
+    let mut columns: Vec<String> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for row in rows {
+        for key in row.keys() {
+            if seen.insert(key.clone()) {
+                columns.push(key.clone());
+            }
+        }
+    }
+    columns.sort();
+
+    let mut w = csv::Writer::from_writer(std::io::stdout());
+    w.write_record(&columns)?;
+    for row in rows {
+        w.write_record(
+            columns
+                .iter()
+                .map(|c| row.get(c).map(String::as_str).unwrap_or("")),
+        )?;
+    }
+    w.flush()?;
     Ok(())
 }

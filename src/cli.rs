@@ -105,6 +105,11 @@ pub struct MetricsArgs {
     #[arg(long)]
     pub explain: bool,
 
+    /// Keep only the N series with the highest peak value (metrics have many
+    /// series; this makes charts readable). Applies to json/jsonl/csv output.
+    #[arg(long)]
+    pub top: Option<usize>,
+
     /// Rollup used when quantizing metrics.
     #[arg(long, value_enum, default_value_t = Rollup::Avg)]
     pub rollup: Rollup,
@@ -128,6 +133,9 @@ pub enum OutputFormat {
     Jsonl,
     /// The `_raw` field of each message, one per line.
     Raw,
+    /// CSV. For metrics, a wide time-series table (timestamp + one column per
+    /// series) ready for `uplot lines --fmt xyy -H -d,`. For logs, a flat table.
+    Csv,
 }
 
 /// Rollup type applied when quantizing metrics into time buckets.

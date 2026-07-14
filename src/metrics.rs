@@ -1,6 +1,8 @@
 //! Metrics query: the Metrics Query API request/response, row assembly (manual
 //! or PromQL-transpiled), and flattening the response into rows.
 
+use std::cell::OnceCell;
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read};
 use std::time::Duration;
 
@@ -113,18 +115,195 @@ pub fn run(session: &Session, args: &MetricsArgs, from: &str, to: &str) -> Resul
     };
     let value = session.metrics_query(&body)?;
 
-    // The full response schema isn't published, so `raw` dumps it verbatim for
-    // inspection (all rows) while json/jsonl flatten just the result row.
-    if args.common.output == OutputFormat::Raw {
-        println!("{}", serde_json::to_string_pretty(&value)?);
-        return Ok(());
+    let result_row = result_row.as_deref();
+    match args.common.output {
+        // `raw` dumps the whole response verbatim (schema isn't fully published).
+        OutputFormat::Raw => {
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        // Wide CSV: group points into series (timestamp column + one per series).
+        OutputFormat::Csv => {
+            let series = collect_series(&value, result_row, args.top, session);
+            write_wide_csv(&series)?;
+        }
+        // json/jsonl emit flat rows; --top filters to the top series first.
+        OutputFormat::Json | OutputFormat::Jsonl => {
+            let rows = match args.top {
+                Some(top) => series_to_rows(
+                    &collect_series(&value, result_row, Some(top), session),
+                    args.common.limit,
+                ),
+                None => flatten(&value, args.common.limit, result_row),
+            };
+            if rows.is_empty() {
+                session.log("no series parsed from response; try --output raw to inspect it");
+            }
+            emit(&rows, args.common.output)?;
+        }
     }
+    Ok(())
+}
 
-    let rows = flatten(&value, args.common.limit, result_row.as_deref());
-    if rows.is_empty() {
+/// Group response points into series, keeping only the top-N by peak if asked.
+fn collect_series(
+    value: &Value,
+    result_row: Option<&str>,
+    top: Option<usize>,
+    session: &Session,
+) -> Vec<Series> {
+    let mut series = group_series(value, result_row);
+    if let Some(top) = top {
+        apply_top(&mut series, top);
+    }
+    if series.is_empty() {
         session.log("no series parsed from response; try --output raw to inspect it");
     }
-    emit(&rows, args.common.output)?;
+    series
+}
+
+/// One metric series: its distinguishing dimensions and its points over time.
+struct Series {
+    dims: ResultRow,
+    points: Box<[(i64, String)]>,
+    cached_peak: OnceCell<f64>,
+}
+
+impl Series {
+    fn peak(&self) -> f64 {
+        *self.cached_peak.get_or_init(|| {
+            self.points
+                .iter()
+                .filter_map(|(_, v)| v.parse::<f64>().ok())
+                .fold(f64::NEG_INFINITY, f64::max)
+        })
+    }
+}
+
+/// Build a legend label for each series from only the dimensions that *differ*
+/// between series (so a per-pod query labels each line by just its pod, not the
+/// constant metric name). Labels are comma-free: the CSV delimiter is a comma
+/// and downstream tools like `uplot` split on it without honoring quoting.
+fn series_labels(series: &[Series]) -> Vec<String> {
+    let mut keys: std::collections::BTreeSet<&String> = std::collections::BTreeSet::new();
+    for s in series {
+        keys.extend(s.dims.keys());
+    }
+    let distinguishing: Vec<&String> = keys
+        .into_iter()
+        .filter(|k| {
+            let mut vals = series.iter().map(|s| s.dims.get(*k));
+            let first = vals.next().unwrap_or(None);
+            vals.any(|v| v != first)
+        })
+        .collect();
+
+    series
+        .iter()
+        .map(|s| {
+            if distinguishing.is_empty() {
+                // A single series (or all identical): fall back to the metric name.
+                s.dims
+                    .get("metric")
+                    .cloned()
+                    .unwrap_or_else(|| "value".to_string())
+            } else {
+                distinguishing
+                    .iter()
+                    .map(|k| format!("{k}={}", s.dims.get(*k).map(String::as_str).unwrap_or("")))
+                    .collect::<Vec<_>>()
+                    .join(";")
+            }
+        })
+        .collect()
+}
+
+/// Group flattened points into series keyed by their dimensions, sorted by time.
+fn group_series(value: &Value, result_row: Option<&str>) -> Vec<Series> {
+    let rows = flatten(value, usize::MAX, result_row);
+    let mut by_key: BTreeMap<ResultRow, Vec<(i64, String)>> = BTreeMap::new();
+    for mut row in rows {
+        let value = row.remove("value").unwrap_or_default();
+        let ts: i64 = row
+            .remove("timestamp")
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(0);
+        // The remaining fields (minus the constant rowId) identify the series.
+        row.remove("rowId");
+        by_key.entry(row).or_default().push((ts, value));
+    }
+    by_key
+        .into_iter()
+        .map(|(dims, mut points)| {
+            points.sort_by_key(|(ts, _)| *ts);
+            Series {
+                dims,
+                points: points.into_boxed_slice(),
+                cached_peak: OnceCell::new(),
+            }
+        })
+        .collect()
+}
+
+/// Keep the `n` highest-peak series, reporting how many were dropped.
+fn apply_top(series: &mut Vec<Series>, k: usize) {
+    series.sort_by(|a, b| b.peak().total_cmp(&a.peak()));
+    if series.len() > k {
+        eprintln!(
+            "[sumo] --top {k}: showing top {k} of {} series by peak value ({} hidden)",
+            series.len(),
+            series.len() - k
+        );
+        series.truncate(k);
+    }
+}
+
+/// Reconstruct flat rows (dims + timestamp + value) from series, capped at `limit`.
+fn series_to_rows(series: &[Series], limit: usize) -> Vec<ResultRow> {
+    let mut out = Vec::new();
+    for s in series {
+        for (ts, v) in &s.points {
+            let mut row = s.dims.clone();
+            row.insert("timestamp".to_string(), ts.to_string());
+            row.insert("value".to_string(), v.clone());
+            out.push(row);
+            if out.len() >= limit {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+/// Write a wide CSV: `timestamp` column plus one column per series, ready for
+/// `uplot lines --fmt xyy -H -d,`.
+fn write_wide_csv(series: &[Series]) -> Result<()> {
+    // Union of all timestamps across series, sorted.
+    let mut timestamps: Vec<i64> = series
+        .iter()
+        .flat_map(|s| s.points.iter().map(|(ts, _)| *ts))
+        .collect();
+    timestamps.sort_unstable();
+    timestamps.dedup();
+
+    // Per-series timestamp→value lookup for filling the grid.
+    let lookups: Vec<std::collections::HashMap<i64, &str>> = series
+        .iter()
+        .map(|s| s.points.iter().map(|(ts, v)| (*ts, v.as_str())).collect())
+        .collect();
+
+    let mut w = csv::Writer::from_writer(std::io::stdout());
+    let mut header = vec!["timestamp".to_string()];
+    header.extend(series_labels(series));
+    w.write_record(&header)?;
+
+    for ts in timestamps {
+        let mut record = vec![ts.to_string()];
+        for lookup in &lookups {
+            record.push(lookup.get(&ts).map(|v| v.to_string()).unwrap_or_default());
+        }
+        w.write_record(&record)?;
+    }
+    w.flush()?;
     Ok(())
 }
 
