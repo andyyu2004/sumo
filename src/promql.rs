@@ -117,19 +117,47 @@ impl Ctx {
                 }
                 bail!("only exact metric names are supported (`__name__=~...` can't translate)");
             }
-            let negated = match m.op {
-                MatchOp::Equal => false,
-                MatchOp::NotEqual => true,
-                MatchOp::Re(_) | MatchOp::NotRe(_) => bail!(
-                    "regex label matcher on `{}` can't translate; Sumo selectors match exact \
-                     values (with `*` wildcards)",
-                    m.name
-                ),
+            // PromQL regex is anchored, and Sumo selector globs (`*`) are too, so
+            // a pattern that's just literals with `.*` maps faithfully to a glob.
+            // Real regex (alternation, char classes, `.`/`+`/`?`, …) can't, and
+            // Sumo has no negated glob, so `!~` only translates a pure literal.
+            let (negated, value) = match m.op {
+                MatchOp::Equal => (false, m.value.clone()),
+                MatchOp::NotEqual => (true, m.value.clone()),
+                MatchOp::Re(_) => {
+                    let glob = regex_to_glob(&m.value).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "regex `{}` on `{}` can't map to a Sumo glob; only literals with `.*` \
+                             translate (e.g. `foo=~\"bar.*\"` → `foo=bar*`)",
+                            m.value,
+                            m.name
+                        )
+                    })?;
+                    (false, glob)
+                }
+                MatchOp::NotRe(_) => {
+                    let glob = regex_to_glob(&m.value).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "regex `{}` on `{}` can't map to a Sumo glob",
+                            m.value,
+                            m.name
+                        )
+                    })?;
+                    if glob.contains('*') {
+                        bail!(
+                            "negated regex `{}` on `{}` needs a negated wildcard, which Sumo \
+                             doesn't support",
+                            m.value,
+                            m.name
+                        );
+                    }
+                    (true, glob)
+                }
             };
             filters.push(Filter {
                 key: m.name.clone(),
                 negated,
-                value: m.value.clone(),
+                value,
             });
         }
 
@@ -319,6 +347,30 @@ impl Ctx {
     }
 }
 
+/// Translate an (anchored) PromQL regex into a Sumo selector glob, or `None` if
+/// it uses any regex feature beyond literal text and `.*`. Explicit `^`/`$`
+/// anchors are stripped since PromQL matches are already fully anchored.
+fn regex_to_glob(re: &str) -> Option<String> {
+    let re = re.strip_prefix('^').unwrap_or(re);
+    let re = re.strip_suffix('$').unwrap_or(re);
+    let mut out = String::new();
+    let mut chars = re.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            // `.*` → `*`; a bare `.` or any other metacharacter isn't a glob.
+            '.' if chars.peek() == Some(&'*') => {
+                chars.next();
+                out.push('*');
+            }
+            '.' | '*' | '+' | '?' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '\\' | '^' | '$' => {
+                return None;
+            }
+            _ => out.push(c),
+        }
+    }
+    Some(out)
+}
+
 fn binop(token: &str) -> Option<BinOp> {
     Some(match token {
         "+" => BinOp::Add,
@@ -449,8 +501,40 @@ mod tests {
     }
 
     #[test]
-    fn rejects_regex_matcher() {
-        assert!(transpile(r#"foo{job=~"api.*"}"#).is_err());
+    fn regex_prefix_becomes_glob() {
+        assert_eq!(render(r#"foo{job=~"api.*"}"#), "A: metric=foo job=api*");
+    }
+
+    #[test]
+    fn regex_contains_becomes_glob() {
+        assert_eq!(
+            render(r#"foo{pod=~".*redis.*"}"#),
+            "A: metric=foo pod=*redis*"
+        );
+    }
+
+    #[test]
+    fn regex_pure_literal_is_exact() {
+        assert_eq!(render(r#"foo{pod=~"exact"}"#), "A: metric=foo pod=exact");
+    }
+
+    #[test]
+    fn negated_literal_regex_translates() {
+        assert_eq!(render(r#"foo{pod!~"redis"}"#), "A: metric=foo pod=!redis");
+    }
+
+    #[test]
+    fn rejects_complex_regex() {
+        // Alternation, char classes, bare `.`, `.+` — no faithful glob.
+        assert!(transpile(r#"foo{job=~"a|b"}"#).is_err());
+        assert!(transpile(r#"foo{job=~"a.b"}"#).is_err());
+        assert!(transpile(r#"foo{job=~"a.+"}"#).is_err());
+    }
+
+    #[test]
+    fn rejects_negated_glob() {
+        // Sumo can't negate a wildcard.
+        assert!(transpile(r#"foo{pod!~"redis.*"}"#).is_err());
     }
 
     #[test]
