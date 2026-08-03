@@ -117,17 +117,20 @@ pub fn run(session: &Session, args: &MetricsArgs, from: &str, to: &str) -> Resul
 
     let result_row = result_row.as_deref();
     match args.common.output {
-        // `raw` dumps the whole response verbatim (schema isn't fully published).
+        // `raw` dumps the whole response verbatim (errors and all) — the escape
+        // hatch for debugging, so we don't intercept query errors here.
         OutputFormat::Raw => {
             println!("{}", serde_json::to_string_pretty(&value)?);
         }
         // Wide CSV: group points into series (timestamp column + one per series).
         OutputFormat::Csv => {
+            check_query_errors(&value)?;
             let series = collect_series(&value, result_row, args.top, session);
             write_wide_csv(&series)?;
         }
         // json/jsonl emit flat rows; --top filters to the top series first.
         OutputFormat::Json | OutputFormat::Jsonl => {
+            check_query_errors(&value)?;
             let rows = match args.top {
                 Some(top) => series_to_rows(
                     &collect_series(&value, result_row, Some(top), session),
@@ -142,6 +145,34 @@ pub fn run(session: &Session, args: &MetricsArgs, from: &str, to: &str) -> Resul
         }
     }
     Ok(())
+}
+
+/// Surface query errors the API reports in the response body. `errors` is a
+/// list of error objects on failure, or a `{errors: [], id}` wrapper on success.
+fn check_query_errors(value: &Value) -> Result<()> {
+    let list = match value.get("errors") {
+        Some(Value::Array(a)) => a.as_slice(),
+        Some(Value::Object(o)) => o
+            .get("errors")
+            .and_then(Value::as_array)
+            .map_or(&[][..], |a| a),
+        _ => &[],
+    };
+    if list.is_empty() {
+        return Ok(());
+    }
+    let messages: Vec<&str> = list
+        .iter()
+        .map(|e| {
+            // `meta.cause` carries the full message with a caret at the offending token.
+            e.get("meta")
+                .and_then(|m| m.get("cause").or_else(|| m.get("message")))
+                .or_else(|| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error")
+        })
+        .collect();
+    bail!("metrics query error:\n{}", messages.join("\n"));
 }
 
 /// Group response points into series, keeping only the top-N by peak if asked.
@@ -316,14 +347,27 @@ fn write_wide_csv(series: &[Series]) -> Result<()> {
 /// pastes directly into the UI; the API path (see `run`) uses the request-level
 /// `quantization` field instead, since it rejects the operator in the query.
 pub fn explain(args: &MetricsArgs) -> Result<()> {
+    // --raw isn't transpiled, so just echo what will be sent.
+    if args.raw {
+        for row in assemble(args)? {
+            println!(
+                "{} = {}    [quantize {}]",
+                row.row_id,
+                row.query,
+                promql::fmt_duration(Duration::from_millis(row.quantization))
+            );
+        }
+        return Ok(());
+    }
+
     let src = read_query(&args.query)?;
     let t = promql::transpile(&src)?;
     let using = args.rollup.as_quantize_using();
+    let explicit = args.quantization.map(|q| q.0);
 
     for (i, leaf) in t.rows.iter().enumerate() {
-        let ms = leaf
-            .range
-            .map(|d| d.as_millis() as u64)
+        let ms = explicit
+            .or_else(|| leaf.range.map(|d| d.as_millis() as u64))
             .unwrap_or(DEFAULT_QUANTIZATION_MS);
         let interval = promql::fmt_duration(Duration::from_millis(ms));
         println!(
@@ -345,18 +389,33 @@ pub fn explain(args: &MetricsArgs) -> Result<()> {
     Ok(())
 }
 
-/// Transpile the PromQL query into metrics rows, deriving each row's bucket size
-/// from its `[range]` window (rangeless rows fall back to the default).
+/// Build the metrics rows to send. With `--raw` the query goes through verbatim
+/// as a single row; otherwise it's transpiled from PromQL, with each row's
+/// bucket size from its `[range]` window (overridable by `-q`, else 1m).
 fn assemble(args: &MetricsArgs) -> Result<Vec<MetricsRow>> {
     let rollup = args.rollup.as_api_str();
+    let explicit = args.quantization.map(|q| q.0);
     let src = read_query(&args.query)?;
-    let t = promql::transpile(&src)?;
 
+    if args.raw {
+        let query = src.trim();
+        if query.is_empty() {
+            bail!("empty query");
+        }
+        return Ok(vec![MetricsRow {
+            row_id: row_id(0)?,
+            query: query.to_string(),
+            quantization: explicit.unwrap_or(DEFAULT_QUANTIZATION_MS),
+            rollup,
+        }]);
+    }
+
+    let t = promql::transpile(&src)?;
     let mut rows: Vec<MetricsRow> = Vec::new();
     for leaf in &t.rows {
-        let quantization = leaf
-            .range
-            .map(|d| d.as_millis() as u64)
+        // Precedence: explicit -q, else the row's own `[range]`, else default.
+        let quantization = explicit
+            .or_else(|| leaf.range.map(|d| d.as_millis() as u64))
             .unwrap_or(DEFAULT_QUANTIZATION_MS);
         rows.push(MetricsRow {
             row_id: row_id(rows.len())?,
@@ -372,20 +431,20 @@ fn assemble(args: &MetricsArgs) -> Result<Vec<MetricsRow>> {
         rows.push(MetricsRow {
             row_id: row_id(rows.len())?,
             query: t.formula.render_join(&t.along),
-            quantization: uniform_quantization(&rows),
+            quantization: explicit.unwrap_or_else(|| uniform_quantization(&rows)),
             rollup,
         });
     }
     Ok(rows)
 }
 
-/// The PromQL source: the positional query, or one piped on stdin.
+/// The query source: the positional argument, or one piped on stdin.
 fn read_query(query: &Option<String>) -> Result<String> {
     if let Some(q) = query {
         return Ok(q.clone());
     }
     if std::io::stdin().is_terminal() {
-        bail!("no PromQL query given: pass one as an argument or pipe it on stdin");
+        bail!("no query given: pass one as an argument or pipe it on stdin");
     }
     let mut buf = String::new();
     std::io::stdin()

@@ -73,13 +73,30 @@ message's `_raw` field.
 
 `sumo metrics` takes a **PromQL** query and transpiles it to Sumo's
 [metrics query syntax](https://www.sumologic.com/help/docs/metrics/metrics-queries/metrics-explorer/)
-(`metric=... | rate | sum`) — PromQL is the only interface.
+(`metric=... | rate | sum`). For anything the transpiler can't express, `--raw`
+passes a native Sumo metrics query straight through.
 
 | Option              | Description                                                        |
 | ------------------- | ------------------------------------------------------------------ |
+| `--raw`             | Send the query verbatim as native Sumo metrics syntax (skip PromQL). |
+| `-q, --quantization <D>` | Bucket size (`15s`/`1m`/`5m`). Required lever for `--raw`; overrides the inferred window for PromQL. |
 | `--explain`         | Print the translated Sumo rows (with quantization) without running them. |
 | `--top <N>`         | Keep only the N series with the highest peak value (charts have many series). |
 | `--rollup <R>`      | Rollup used when quantizing: `avg` (default), `sum`, `min`, `max`, `count`. |
+
+**`--raw`** bypasses the transpiler for queries it rejects (general regex,
+`histogram_quantile`, `topk`, and other Sumo-native operators). The query is
+sent as a single row; since there's no PromQL `[range]`, set the bucket size
+with `-q` (default `1m`). Query errors from the API are surfaced with the
+offending token, e.g.:
+
+```sh
+$ sumo metrics --raw 'metric=cpu | rate | topk(3, sum by pod)' -q 5m
+error: metrics query error:
+[1.24] failure: ')' expected but 'b' found.
+metric=cpu | rate | topk(3, sum by pod)
+                           ^
+```
 
 Vector expressions become query rows (`A`, `B`, `C`… — one per selector) and
 the surrounding arithmetic/comparisons become a **join/formula** row referencing

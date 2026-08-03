@@ -29,6 +29,21 @@ pub fn parse_time(input: &str, now_ms: u128) -> Result<String> {
     Ok(s.to_string())
 }
 
+/// A duration in milliseconds, parsed from a `15s`/`1m`/`5m`/`1h`/`1d` string.
+/// Implements `FromStr` so clap validates it at parse time rather than late.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Millis(pub u64);
+
+impl std::str::FromStr for Millis {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        parse_duration_ms(s)
+            .map(|ms| Millis(ms as u64))
+            .map_err(|e| e.to_string())
+    }
+}
+
 /// Parse a simple duration like "15m", "2h", "1d", "30s" into milliseconds.
 pub fn parse_duration_ms(s: &str) -> Result<u128> {
     let s = s.trim();

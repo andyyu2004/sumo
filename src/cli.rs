@@ -97,9 +97,16 @@ pub struct LogsArgs {
 #[derive(Args, Debug)]
 pub struct MetricsArgs {
     /// A PromQL query, transpiled to Sumo metrics syntax. Bucket size comes from
-    /// the query's `[range]` windows (rangeless selectors default to 1m). If
-    /// omitted, the query is read from stdin.
+    /// the query's `[range]` windows (rangeless selectors default to 1m). With
+    /// --raw, this is instead a native Sumo metrics query. If omitted, the query
+    /// is read from stdin.
     pub query: Option<String>,
+
+    /// Send the query to the Metrics Query API verbatim as native Sumo metrics
+    /// syntax, bypassing the PromQL transpiler. Use for queries the transpiler
+    /// can't express (general regex, histogram_quantile, Sumo-only operators).
+    #[arg(long)]
+    pub raw: bool,
 
     /// Print the translated Sumo query rows without executing them.
     #[arg(long)]
@@ -109,6 +116,12 @@ pub struct MetricsArgs {
     /// series; this makes charts readable). Applies to json/jsonl/csv output.
     #[arg(long)]
     pub top: Option<usize>,
+
+    /// Quantization (bucket) size: s/m/h/d, e.g. 15s, 1m, 5m. Required lever for
+    /// --raw (default 1m); for PromQL it overrides the window inferred from
+    /// `[range]`.
+    #[arg(short = 'q', long)]
+    pub quantization: Option<crate::time::Millis>,
 
     /// Rollup used when quantizing metrics.
     #[arg(long, value_enum, default_value_t = Rollup::Avg)]
