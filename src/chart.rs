@@ -92,16 +92,7 @@ pub fn html(lines: &[Line], meta: &Meta) -> Result<String> {
     ))
 }
 
-const CSS: &str = "\
-svg#sumo-chart{background:#0f1117;font:12px system-ui,-apple-system,'Segoe UI',sans-serif}\
-.bg{fill:#0f1117}.t{fill:#8b93a3}.lgt{fill:#c9d1d9}.num{fill:#c9d1d9;font-variant-numeric:tabular-nums}\
-.title{fill:#d8dee9;font:13px ui-monospace,Menlo,monospace}.sumo{fill:#7d8590;font:12px ui-monospace,Menlo,monospace}\
-.grid{stroke:#232833}.axis{stroke:#3a4150}.xh{stroke:#5b6475;stroke-dasharray:3 3}\
-g.lg{cursor:pointer}g.lg.off{opacity:.35}.rowbg{fill:transparent}g.lg:hover .rowbg{fill:#171b23}\
-g.s polyline{fill:none;stroke-width:1.25;stroke-linejoin:round;stroke-linecap:round}g.s polyline.partial{stroke-dasharray:3 3}\
-g.s{transition:opacity .12s}g.s.dim{opacity:.6}g.s.hot polyline{stroke-width:2}\
-.tip rect{fill:#1a1e26;stroke-width:1}.tip text{fill:#9aa4b2}.tip .h{fill:#f0f3f6;font-weight:600}.tip .v{fill:#f0f3f6}";
-
+const CSS: &str = include_str!("chart.css");
 const JS: &str = include_str!("chart.js");
 
 fn esc(s: &str) -> String {
