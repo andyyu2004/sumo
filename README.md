@@ -185,6 +185,15 @@ sumo chart 'metric=container_memory_working_set_bytes namespace=x | sum by pod' 
   close) and a row in an event list under the axis. Hovering a number, its
   line or its row highlights the event in both places. A `--vline` outside the
   data's time range is listed in the header instead of drawn.
+- Each value is drawn flat across its bucket, not as a point joined to the
+  next. Sumo quantizes on a fixed grid aligned to multiples of `-q` (00:24,
+  00:26, … for `2m`) and labels each bucket by its start, so a reading at
+  00:25:00 comes back as the 00:24–00:26 bucket; where in the bucket it was
+  taken is unknown. The width is the spacing of the data, so with `-q` below
+  the scrape interval each reading is held until the next one. To line
+  readings up with events, use a `-q` at or below the scrape interval; the
+  Sumo UI joins bucket starts with straight lines, which shifts values up to
+  one bucket early.
 - Missing buckets break the line. A bucket that hadn't ended when the query
   ran is still filling in (a sum over pods reads low), so its segment is
   dashed and it's left out of Latest/Min/Max and `--rank`.

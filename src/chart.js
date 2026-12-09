@@ -115,8 +115,13 @@
 
   // --- data ---------------------------------------------------------------
 
+  // Each point is a bucket labelled by its start; with a known step it's drawn
+  // flat across [start, start + step), since the value (a rollup) could come
+  // from anywhere in it.
+  const STEP = D.step > 0 ? D.step : 0;
   let T0 = Infinity, T1 = -Infinity;
   for (const s of D.series) for (const p of s.pts) { if (p[0] < T0) T0 = p[0]; if (p[0] > T1) T1 = p[0]; }
+  T1 += STEP;
   // Vertical lines outside the data are listed in the header instead.
   const vlines = D.vlines.filter((v) => v.t >= T0 && v.t <= T1).sort((a, b) => a.t - b.t);
   const vOutside = D.vlines.filter((v) => v.t < T0 || v.t > T1);
@@ -140,6 +145,18 @@
     if (cur.length) out.push(cur);
     return out;
   });
+
+  // Index of the bucket in `pts` (sorted by time) that contains time `t`, or
+  // -1 if `t` falls in a gap.
+  function bucketAt(pts, t) {
+    let lo = 0, hi = pts.length - 1;
+    if (hi < 0 || t < pts[0][0]) return -1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (pts[mid][0] <= t) lo = mid; else hi = mid - 1;
+    }
+    return t < pts[lo][0] + STEP ? lo : -1;
+  }
 
   // Index of the point in `pts` (sorted by time) closest to time `t`.
   function nearest(pts, t) {
@@ -273,17 +290,26 @@
       const s = D.series[i];
       const g = el("g", { class: "s", stroke: s.color, fill: s.color }, plot);
       if (hidden.has(i)) g.setAttribute("visibility", "hidden");
-      const draw = (run, cls) => {
-        if (run.length === 1) el("circle", { cx: X(run[0][0]), cy: Y(run[0][1]), r: 2 }, g);
-        else el("polyline", { class: cls, points: run.map((p) => `${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`).join(" ") }, g);
+      const xy = (t, v) => `${X(t).toFixed(1)},${Y(v).toFixed(1)}`;
+      // `from` is the value to rise or fall from, joining onto the run before.
+      const draw = (run, cls, from) => {
+        if (STEP) {
+          const pts = run.flatMap((p) => [xy(p[0], p[1]), xy(p[0] + STEP, p[1])]);
+          if (from != null) pts.unshift(xy(run[0][0], from));
+          el("polyline", { class: cls, points: pts.join(" ") }, g);
+        } else if (run.length === 1) el("circle", { cx: X(run[0][0]), cy: Y(run[0][1]), r: 2 }, g);
+        else el("polyline", { class: cls, points: run.map((p) => xy(p[0], p[1])).join(" ") }, g);
       };
       for (const run of runs[i]) {
-        // Split at the cutoff; the dashed tail starts at the last confirmed
-        // point so the two join up.
+        // Split at the cutoff; the dashed tail joins on to the last confirmed
+        // bucket.
         let k = 0;
         while (k < run.length && run[k][0] <= D.cutoff) k++;
         if (k > 0) draw(run.slice(0, k), "");
-        if (k < run.length) draw(run.slice(Math.max(0, k - 1)), "partial");
+        if (k < run.length) {
+          if (STEP) draw(run.slice(k), "partial", k > 0 ? run[k - 1][1] : null);
+          else draw(run.slice(Math.max(0, k - 1)), "partial");
+        }
       }
       groups[i] = g;
     }
@@ -425,7 +451,8 @@
   function showTip(i, t, v, px, py) {
     const s = D.series[i];
     L.tipText.replaceChildren();
-    const lines = [[s.label, "h"], [fullTime(t), ""], [`${fmtValue(v)}  ·  ${v.toLocaleString(undefined, { maximumFractionDigits: 2 })}`, "v"]];
+    const when = STEP ? fullTime(t).replace(/(\d\d:\d\d) /, `$1–${clock(t + STEP)} `) : fullTime(t);
+    const lines = [[s.label, "h"], [when, ""], [`${fmtValue(v)}  ·  ${v.toLocaleString(undefined, { maximumFractionDigits: 2 })}`, "v"]];
     if (t > D.cutoff) lines.push(["incomplete: bucket was still filling in", ""]);
     // Events within a few pixels of the cursor's time.
     for (const ev of vlines) {
@@ -463,16 +490,15 @@
     let best = null;
     D.series.forEach((s, i) => {
       if (hidden.has(i)) return;
-      const k = nearest(s.pts, t);
+      const k = STEP ? bucketAt(s.pts, t) : nearest(s.pts, t);
       if (k < 0) return;
       const [pt, pv] = s.pts[k];
-      // Don't snap to a line across a gap in its data.
-      if (D.step > 0 && Math.abs(pt - t) > D.step) return;
       const d = Math.abs(L.Y(pv) - p.y);
       if (!best || d < best.d) best = { i, pt, pv, d };
     });
     if (!best) return hideHover();
-    const px = L.X(best.pt), py = L.Y(best.pv);
+    // With buckets, mark the middle of the hovered one.
+    const px = L.X(best.pt + STEP / 2), py = L.Y(best.pv);
     focus(best.i);
     L.xh.setAttribute("x1", px);
     L.xh.setAttribute("x2", px);
