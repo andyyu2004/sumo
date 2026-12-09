@@ -101,7 +101,7 @@ pub fn run(session: &Session, args: &LogsArgs, from: &str, to: &str) -> Result<(
     }
     let rows = result?;
 
-    emit(&rows, args.common.output)?;
+    emit(&rows, args.out.output)?;
     Ok(())
 }
 
@@ -121,7 +121,7 @@ fn drive(session: &Session, job_id: &str, args: &LogsArgs) -> Result<Vec<ResultR
         Kind::Auto => ResultKind::Messages,
     };
 
-    session.fetch(job_id, kind, args.common.limit)
+    session.fetch(job_id, kind, args.out.limit)
 }
 
 /// Read the query from the argument, or from stdin if none was given.

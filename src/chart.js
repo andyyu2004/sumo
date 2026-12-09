@@ -43,6 +43,8 @@
   const parts = (t) => Object.fromEntries(partsFmt.formatToParts(new Date(t)).map((x) => [x.type, x.value]));
   const clock = (t) => { const p = parts(t); return `${p.hour}:${p.minute}`; };
   const fullTime = (t) => { const p = parts(t); return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute} ${p.timeZoneName}`; };
+  const secFmt = new Intl.DateTimeFormat("en-US", { timeZone: TZ, hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+  const clockSec = (t) => secFmt.format(new Date(t));
   // Offset of the zone from UTC at time t, in ms.
   const offset = (t) => {
     const p = parts(t);
@@ -113,6 +115,13 @@
 
   let T0 = Infinity, T1 = -Infinity;
   for (const s of D.series) for (const p of s.pts) { if (p[0] < T0) T0 = p[0]; if (p[0] > T1) T1 = p[0]; }
+  // Vertical lines outside the data are listed in the header instead.
+  const vlines = D.vlines.filter((v) => v.t >= T0 && v.t <= T1).sort((a, b) => a.t - b.t);
+  const vOutside = D.vlines.filter((v) => v.t < T0 || v.t > T1);
+  const vName = (v) => v.label || clockSec(v.t);
+  const outsideNote = vOutside.length
+    ? `outside range: ${vOutside.map((v) => `${vName(v)} (${fullTime(v.t)})`).join(", ")}`
+    : "";
   // Contiguous runs per series, split where buckets are missing.
   const runs = D.series.map((s) => {
     const out = [];
@@ -142,7 +151,6 @@
 
   // --- rendering ----------------------------------------------------------
 
-  document.getElementById("static")?.remove();
   const root = el("g", {}, svg);
   let L = null; // current layout, used by the hover handlers
 
@@ -181,10 +189,8 @@
   });
 
   function render() {
-    // In an HTML page clientWidth excludes the scrollbar; a standalone SVG's
-    // root element has no such box, so use the window there.
-    const page = document.documentElement.tagName === "HTML" ? document.documentElement.clientWidth : window.innerWidth;
-    const winW = Math.max(480, page);
+    // clientWidth excludes the scrollbar.
+    const winW = Math.max(480, document.documentElement.clientWidth);
     const W = Math.min(winW, MAX_W);
     // Centre the chart in the window.
     const ox = Math.floor((winW - W) / 2);
@@ -205,7 +211,7 @@
     el("rect", { class: "bg", x: -ox, width: winW, height: H }, root);
 
     // Header: PromQL and the range/note on one line, then the Sumo rows.
-    const right = [`${fullTime(T0)} → ${clock(T1)}`, D.note, tzNote].filter(Boolean).join("  ·  ");
+    const right = [`${fullTime(T0)} → ${clock(T1)}`, D.note, outsideNote, tzNote].filter(Boolean).join("  ·  ");
     const rightW = measure(right, "t");
     text(right, { class: "t", x: W - PAD, y: PAD + 12, "text-anchor": "end" }, root);
     text(truncate(D.title, "title", W - 3 * PAD - rightW), { class: "title", x: PAD, y: PAD + 12 }, root);
@@ -218,6 +224,8 @@
     const vpts = (visible.length ? visible : D.series.map((_, i) => i)).flatMap((i) => D.series[i].pts);
     let lo = Infinity, hi = -Infinity;
     for (const p of vpts) { if (p[1] < lo) lo = p[1]; if (p[1] > hi) hi = p[1]; }
+    // Keep reference lines in view: a limit well above usage is the point.
+    for (const h of D.hlines) { if (h.v < lo) lo = h.v; if (h.v > hi) hi = h.v; }
     const [ylo, yhi, ystep] = niceRange(lo, hi, Math.max(3, Math.floor(plotH / 70)));
     const yticks = [];
     for (let v = ylo; v <= yhi + ystep * 1e-9; v += ystep) yticks.push(v);
@@ -265,6 +273,35 @@
         if (k < run.length) draw(run.slice(Math.max(0, k - 1)), "partial");
       }
       groups[i] = g;
+    }
+
+    // Reference lines, labelled on a backing so they read over the series.
+    const ann = el("g", { class: "ann" }, root);
+    const tag = (s, x, y, anchor, cls) => {
+      const g = el("g", { class: cls }, ann);
+      const t = text(s, { x, y, "text-anchor": anchor }, g);
+      const b = t.getBBox();
+      g.insertBefore(el("rect", { x: b.x - 4, y: b.y - 1, width: b.width + 8, height: b.height + 2, rx: 3 }, g), t);
+      return b;
+    };
+    for (const h of D.hlines) {
+      const y = Y(h.v);
+      el("line", { class: "hline", x1: left, x2: rightEdge, y1: y, y2: y }, ann);
+      tag(h.label ? `${h.label} ${fmtValue(h.v)}` : fmtValue(h.v), rightEdge - 6, y - 5, "end", "htag");
+    }
+    // Event labels sit along the top, dropping a row when they'd overlap.
+    const rowsEnd = [];
+    for (const v of vlines) {
+      const x = X(v.t);
+      el("line", { class: "vline", x1: x, x2: x, y1: top, y2: bottom }, ann);
+      const label = `${vName(v)}${v.label ? " " + clockSec(v.t) : ""}`;
+      const w = measure(label, "t") + 8;
+      const flip = x + 6 + w > rightEdge;
+      const x0 = flip ? x - 6 - w : x + 2;
+      let r = rowsEnd.findIndex((end) => x0 > end + 4);
+      if (r < 0) { r = rowsEnd.length; rowsEnd.push(0); }
+      rowsEnd[r] = x0 + w;
+      tag(label, flip ? x - 6 : x + 6, top + 13 + r * 17, flip ? "end" : "start", "vtag");
     }
 
     // Legend table: swatch, label, then Latest/Min/Max columns.
@@ -325,6 +362,10 @@
     L.tipText.replaceChildren();
     const lines = [[s.label, "h"], [fullTime(t), ""], [`${fmtValue(v)}  ·  ${v.toLocaleString(undefined, { maximumFractionDigits: 2 })}`, "v"]];
     if (t > D.cutoff) lines.push(["incomplete: bucket was still filling in", ""]);
+    // Events within a few pixels of the cursor's time.
+    for (const ev of vlines) {
+      if (Math.abs(L.X(ev.t) - px) <= 6) lines.push([`${vName(ev)} · ${fullTime(ev.t).replace(/(\d\d:\d\d) /, `${clockSec(ev.t)} `)}`, "ev"]);
+    }
     lines.forEach(([line, cls], k) => {
       const span = el("tspan", { x: 10, dy: k === 0 ? "1.35em" : "1.45em", class: cls }, L.tipText);
       span.textContent = line;

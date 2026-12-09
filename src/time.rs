@@ -29,6 +29,19 @@ pub fn parse_time(input: &str, now_ms: u128) -> Result<String> {
     Ok(s.to_string())
 }
 
+/// A user-supplied point in time as epoch millis: anything `parse_time`
+/// accepts, with ISO-8601 needing a zone.
+pub fn parse_instant(input: &str, now_ms: u128) -> Result<i64> {
+    let s = parse_time(input, now_ms)?;
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        return s.parse().map_err(|_| anyhow!("time '{s}' is out of range"));
+    }
+    let ts: jiff::Timestamp = s
+        .parse()
+        .with_context(|| format!("'{s}' is not an ISO-8601 time with a zone, e.g. 2026-12-08T00:26:37Z"))?;
+    Ok(ts.as_millisecond())
+}
+
 /// A duration in milliseconds, parsed from a `15s`/`1m`/`5m`/`1h`/`1d` string.
 /// Implements `FromStr` so clap validates it at parse time rather than late.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -63,3 +76,4 @@ pub fn parse_duration_ms(s: &str) -> Result<u128> {
     };
     Ok(n * mult)
 }
+

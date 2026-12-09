@@ -27,17 +27,20 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     match &cli.command {
         Command::Logs(args) => {
-            output::check_logs_format(args.common.output)?;
             let (session, from, to) = setup(&args.common)?;
             logs::run(&session, args, &from, &to)
         }
         Command::Metrics(args) => {
             // --explain needs no credentials or network; handle it up front.
             if args.explain {
-                return metrics::explain(args);
+                return metrics::explain(&args.q);
             }
             let (session, from, to) = setup(&args.common)?;
             metrics::run(&session, args, &from, &to)
+        }
+        Command::Chart(args) => {
+            let (session, from, to) = setup(&args.common)?;
+            metrics::chart(&session, args, &from, &to)
         }
     }
 }

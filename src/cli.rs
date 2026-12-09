@@ -28,6 +28,8 @@ pub enum Command {
     Logs(LogsArgs),
     /// Run a metrics query against the Metrics Query API.
     Metrics(MetricsArgs),
+    /// Chart a metrics query as an interactive HTML page (written to stdout).
+    Chart(ChartArgs),
 }
 
 /// Flags shared by every subcommand.
@@ -43,17 +45,9 @@ pub struct Common {
     pub to: String,
 
     /// IANA time zone used to interpret the time range (logs) and to label
-    /// chart time axes (metrics).
+    /// chart time axes (chart).
     #[arg(long, default_value = "UTC")]
     pub tz: String,
-
-    /// Maximum number of rows to fetch.
-    #[arg(short, long, default_value_t = 100)]
-    pub limit: usize,
-
-    /// Output format.
-    #[arg(short, long, value_enum, default_value_t = OutputFormat::Json)]
-    pub output: OutputFormat,
 
     /// Sumo Logic API base URL (deployment specific). Note: this is the API
     /// host (api.<deployment>.sumologic.com), not the web-UI/org host.
@@ -92,11 +86,68 @@ pub struct LogsArgs {
     pub timeout: u64,
 
     #[command(flatten)]
+    pub out: OutputArgs,
+
+    #[command(flatten)]
     pub common: Common,
+}
+
+/// Flags for commands that print rows.
+#[derive(Args, Debug)]
+pub struct OutputArgs {
+    /// Maximum number of rows to fetch.
+    #[arg(short, long, default_value_t = 100)]
+    pub limit: usize,
+
+    /// Output format.
+    #[arg(short, long, value_enum, default_value_t = OutputFormat::Json)]
+    pub output: OutputFormat,
 }
 
 #[derive(Args, Debug)]
 pub struct MetricsArgs {
+    #[command(flatten)]
+    pub q: MetricsQuery,
+
+    /// Print the translated Sumo query rows without executing them.
+    #[arg(long)]
+    pub explain: bool,
+
+    #[command(flatten)]
+    pub out: OutputArgs,
+
+    #[command(flatten)]
+    pub common: Common,
+}
+
+#[derive(Args, Debug)]
+pub struct ChartArgs {
+    #[command(flatten)]
+    pub q: MetricsQuery,
+
+    /// Unit suffixes on chart values: binary (Ki, Mi, Gi) or decimal (k, M, G,
+    /// as the Sumo UI shows).
+    #[arg(long, value_enum, default_value_t = Units::Binary)]
+    pub units: Units,
+
+    /// A horizontal line at VALUE, e.g. a limit: `3Gi=limit`, `500Mi`, `0.8`.
+    /// Suffixes k/M/G/T are 1000-based, Ki/Mi/Gi/Ti 1024-based. Repeatable.
+    #[arg(long, value_name = "VALUE[=LABEL]", allow_hyphen_values = true)]
+    pub hline: Vec<crate::chart::HLine>,
+
+    /// A vertical line at TIME, e.g. an event: `2026-12-08T00:26:37Z=OOMKill`.
+    /// TIME is ISO-8601 with a zone (Z or +hh:mm), epoch millis, or relative
+    /// like -2h. Repeatable.
+    #[arg(long, visible_alias = "event", value_name = "TIME[=LABEL]", allow_hyphen_values = true)]
+    pub vline: Vec<crate::chart::VLine>,
+
+    #[command(flatten)]
+    pub common: Common,
+}
+
+/// The metrics query, shared by `metrics` and `chart`.
+#[derive(Args, Debug)]
+pub struct MetricsQuery {
     /// A PromQL query, transpiled to Sumo metrics syntax. Bucket size comes from
     /// the query's `[range]` windows (rangeless selectors default to 1m). With
     /// --raw, this is instead a native Sumo metrics query. If omitted, the query
@@ -109,13 +160,9 @@ pub struct MetricsArgs {
     #[arg(long)]
     pub raw: bool,
 
-    /// Print the translated Sumo query rows without executing them.
-    #[arg(long)]
-    pub explain: bool,
-
     /// Keep only the N highest-ranked series (see --rank); metrics have many
-    /// series and this makes charts readable. Applies to every output except
-    /// raw. svg/html default to the top 20.
+    /// series and this makes charts readable. Ignored by `metrics -o raw`;
+    /// `chart` defaults to the top 20.
     #[arg(long)]
     pub top: Option<usize>,
 
@@ -132,14 +179,6 @@ pub struct MetricsArgs {
     /// Rollup used when quantizing metrics.
     #[arg(long, value_enum, default_value_t = Rollup::Avg)]
     pub rollup: Rollup,
-
-    /// Unit suffixes on chart values (svg/html): binary (Ki, Mi, Gi) or
-    /// decimal (k, M, G, as the Sumo UI shows).
-    #[arg(long, value_enum, default_value_t = Units::Binary)]
-    pub units: Units,
-
-    #[command(flatten)]
-    pub common: Common,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -162,10 +201,6 @@ pub enum OutputFormat {
     /// CSV. For metrics, a wide time-series table (timestamp + one column per
     /// series) ready for `uplot lines --fmt xyy -H -d,`. For logs, a flat table.
     Csv,
-    /// Metrics only: a standalone SVG line chart.
-    Svg,
-    /// Metrics only: the SVG chart in a minimal HTML page.
-    Html,
 }
 
 /// What --top ranks series by, over the queried range.

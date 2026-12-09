@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 use crate::cli::OutputFormat;
 
@@ -34,21 +34,8 @@ pub fn emit(rows: &[ResultRow], format: OutputFormat) -> Result<()> {
             }
         }
         OutputFormat::Csv => flat_csv(rows)?,
-        other => check_logs_format(other)?,
     }
     Ok(())
-}
-
-/// Reject the metrics-only chart formats before a log search is started.
-pub fn check_logs_format(format: OutputFormat) -> Result<()> {
-    match format {
-        OutputFormat::Json
-        | OutputFormat::Jsonl
-        | OutputFormat::Logfmt
-        | OutputFormat::Raw
-        | OutputFormat::Csv => Ok(()),
-        other => bail!("-o {} is only supported for metrics", format!("{other:?}").to_lowercase()),
-    }
 }
 
 /// Render a row as logfmt. Keys are sorted, except `_raw`, which goes last

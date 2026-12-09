@@ -1,6 +1,6 @@
-//! HTML/SVG line charts for metrics series (`-o html`, `-o svg`). Rust only
-//! packages the series as data; the embedded script (`chart.js`) draws the
-//! chart when the file is opened in a browser.
+//! Interactive HTML line charts for metrics series (`sumo chart`). Rust only
+//! packages the series as data; the page's script (`chart.js`) draws the chart
+//! in the browser.
 
 use anyhow::{Result, bail};
 
@@ -18,6 +18,69 @@ pub struct Line {
     pub points: Vec<(i64, f64)>,
 }
 
+/// `--hline VALUE[=LABEL]`: a horizontal reference line, e.g. a limit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HLine {
+    pub value: f64,
+    pub label: Option<String>,
+}
+
+/// `--vline TIME[=LABEL]`: a vertical reference line, e.g. an event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VLine {
+    /// Epoch millis.
+    pub time: i64,
+    pub label: Option<String>,
+}
+
+/// Split `X=LABEL` at the first `=`; an empty label counts as none.
+fn split_label(s: &str) -> (&str, Option<String>) {
+    match s.split_once('=') {
+        Some((x, label)) => (x.trim(), Some(label.trim().to_string()).filter(|l| !l.is_empty())),
+        None => (s.trim(), None),
+    }
+}
+
+impl std::str::FromStr for HLine {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (v, label) = split_label(s);
+        let split = v
+            .find(|c: char| c.is_ascii_alphabetic() && c != 'e' && c != 'E')
+            .unwrap_or(v.len());
+        let (num, suffix) = v.split_at(split);
+        let mult = match suffix {
+            "" => 1.0,
+            "k" | "K" => 1e3,
+            "M" => 1e6,
+            "G" => 1e9,
+            "T" => 1e12,
+            "Ki" => 1024.0,
+            "Mi" => 1024f64.powi(2),
+            "Gi" => 1024f64.powi(3),
+            "Ti" => 1024f64.powi(4),
+            other => return Err(format!("unknown suffix '{other}' in '{v}' (use k/M/G/T or Ki/Mi/Gi/Ti)")),
+        };
+        let n: f64 = num
+            .parse()
+            .ok()
+            .filter(|n: &f64| n.is_finite())
+            .ok_or_else(|| format!("'{v}' is not a number, e.g. 3Gi, 500Mi, 0.8"))?;
+        Ok(HLine { value: n * mult, label })
+    }
+}
+
+impl std::str::FromStr for VLine {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (t, label) = split_label(s);
+        let time = crate::time::parse_instant(t, crate::time::now_ms()).map_err(|e| e.to_string())?;
+        Ok(VLine { time, label })
+    }
+}
+
 /// What the chart shows around the lines.
 pub struct Meta<'a> {
     /// IANA zone for axis and tooltip times.
@@ -33,14 +96,16 @@ pub struct Meta<'a> {
     /// Points after this (epoch ms) are in a bucket that was still filling in
     /// when the query ran: drawn dashed, left out of Latest/Min/Max.
     pub cutoff: i64,
+    pub hlines: &'a [HLine],
+    pub vlines: &'a [VLine],
 }
 
-/// An SVG that draws the chart when opened in a browser (like a flamegraph):
-/// sized to the window's width (up to a cap), a Latest/Min/Max table
-/// underneath, hovering the plot shows the nearest line's label, time and
+/// A self-contained HTML page whose script (`chart.js`) draws the chart into
+/// its `<svg>`: sized to the window's width (up to a cap), a Latest/Min/Max
+/// table underneath, hovering the plot shows the nearest line's label, time and
 /// value, and clicking a table row hides or shows its line and rescales the y
-/// axis. Where scripts don't run, only a note is shown.
-pub fn svg(lines: &[Line], meta: &Meta) -> Result<String> {
+/// axis.
+pub fn html(lines: &[Line], meta: &Meta) -> Result<String> {
     if lines.iter().all(|l| l.points.is_empty()) {
         bail!("no numeric data points to chart");
     }
@@ -60,35 +125,31 @@ pub fn svg(lines: &[Line], meta: &Meta) -> Result<String> {
         "step": step,
         "cutoff": meta.cutoff,
         "legendRows": LEGEND_ROWS,
+        "hlines": meta.hlines.iter().map(|h| serde_json::json!({ "v": h.value, "label": h.label })).collect::<Vec<_>>(),
+        "vlines": meta.vlines.iter().map(|v| serde_json::json!({ "t": v.time, "label": v.label })).collect::<Vec<_>>(),
         "series": lines.iter().map(|l| serde_json::json!({
             "label": l.label,
             "pts": l.points,
         })).collect::<Vec<_>>(),
     });
-    // Keep the payload from closing the CDATA section or (inlined in HTML) the
-    // script element; both sequences can only occur inside JSON strings.
-    let data = serde_json::to_string(&data)?
-        .replace("]]>", "]]\\u003e")
-        .replace("</", "<\\/");
+    // `</` can only occur inside JSON strings; escape it so a label can't
+    // close the script element.
+    let data = serde_json::to_string(&data)?.replace("</", "<\\/");
     Ok(format!(
-        r#"<svg id="sumo-chart" xmlns="http://www.w3.org/2000/svg" width="640" height="80" viewBox="0 0 640 80">
-<style>{CSS}</style>
-<g id="static"><rect class="bg" width="100%" height="100%"/><text class="t" x="20" y="45">Open this file in a web browser to view the chart: {title}</text></g>
-<script><![CDATA[
+        r#"<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>{title}</title>
+<style>
+html, body {{ margin: 0; background: #0f1117; }}
+svg {{ display: block; }}
+{CSS}</style></head>
+<body>
+<svg id="sumo-chart" xmlns="http://www.w3.org/2000/svg"></svg>
+<script>
 const D = {data};
-{JS}]]></script>
-</svg>
+{JS}</script>
+</body></html>
 "#,
         title = esc(meta.title),
-    ))
-}
-
-/// The SVG chart in a minimal HTML page.
-pub fn html(lines: &[Line], meta: &Meta) -> Result<String> {
-    Ok(format!(
-        "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>{}</title>\n<style>html,body{{margin:0;background:#0f1117}}svg{{display:block}}</style></head>\n<body>\n{}</body></html>\n",
-        esc(meta.title),
-        svg(lines, meta)?
     ))
 }
 
@@ -107,9 +168,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn svg_escapes_labels_in_script_data() {
+    fn html_escapes_labels_in_script_data() {
         let lines = [Line {
-            label: "a</script>]]>b".to_string(),
+            label: "a</script>b".to_string(),
             points: vec![(0, 1.0), (60_000, 2.0)],
         }];
         let meta = Meta {
@@ -119,10 +180,29 @@ mod tests {
             note: None,
             units: Units::Binary,
             cutoff: i64::MAX,
+            hlines: &[],
+            vlines: &[],
         };
-        let out = svg(&lines, &meta).unwrap();
+        let out = html(&lines, &meta).unwrap();
         assert!(!out.contains("a</script>"));
-        assert_eq!(out.matches("]]>").count(), 1, "only the CDATA terminator");
-        assert!(out.contains("q&lt;1"));
+        assert!(out.contains("<title>q&lt;1</title>"));
+    }
+
+    #[test]
+    fn parse_annotations() {
+        let h: HLine = "3Gi=limit".parse().unwrap();
+        assert_eq!(h, HLine { value: 3.0 * 1024f64.powi(3), label: Some("limit".into()) });
+        assert_eq!("1.5e3".parse::<HLine>().unwrap().value, 1500.0);
+        assert_eq!("-2k".parse::<HLine>().unwrap().value, -2000.0);
+        assert_eq!("2G=".parse::<HLine>().unwrap().label, None);
+        assert!("3Gb".parse::<HLine>().is_err());
+        assert!("x".parse::<HLine>().is_err());
+
+        let v: VLine = "2026-12-08T00:26:37Z=OOMKill a=b".parse().unwrap();
+        assert_eq!(v, VLine { time: 1_796_689_597_000, label: Some("OOMKill a=b".into()) });
+        assert_eq!("1700000000000".parse::<VLine>().unwrap().time, 1_700_000_000_000);
+        assert_eq!("2026-12-08T10:26:37.5+10:00".parse::<VLine>().unwrap().time, 1_796_689_597_500);
+        assert!("2026-12-08T00:26:37".parse::<VLine>().is_err());
+        assert!("yesterday".parse::<VLine>().is_err());
     }
 }

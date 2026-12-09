@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::cli::{MetricsArgs, OutputFormat, Rank};
+use crate::cli::{ChartArgs, MetricsArgs, MetricsQuery, OutputFormat, Rank};
 use crate::output::{ResultRow, emit};
 use crate::promql;
 use crate::session::Session;
@@ -89,10 +89,22 @@ impl TimeBoundary {
 /// Bucket size used when neither `-q` nor a PromQL `[range]` supplies one.
 const DEFAULT_QUANTIZATION_MS: u64 = 60_000;
 
-/// Run a metrics query: assemble rows, then a single synchronous POST.
-pub fn run(session: &Session, args: &MetricsArgs, from: &str, to: &str) -> Result<()> {
-    let src = read_query(&args.query)?;
-    let queries = assemble(args, &src)?;
+/// The response to a query, and what's needed to read it.
+struct Response {
+    value: Value,
+    /// The row to report: the join formula, or the sole leaf. Earlier rows are
+    /// just translation scaffolding.
+    result_row: Option<String>,
+    /// Buckets are stamped with their start. One that hadn't ended when the
+    /// response came back is still filling in (a sum over pods comes out low),
+    /// so it's unconfirmed: points after `cutoff` don't count for ranking and
+    /// charts draw them dashed. A range wholly in the past has none.
+    cutoff: i64,
+}
+
+/// Assemble the rows and run them as a single synchronous POST.
+fn execute(session: &Session, q: &MetricsQuery, src: &str, from: &str, to: &str) -> Result<Response> {
+    let queries = assemble(q, src)?;
     if queries.is_empty() {
         bail!("no metrics query: pass one as an argument, via --row, or on stdin");
     }
@@ -104,25 +116,24 @@ pub fn run(session: &Session, args: &MetricsArgs, from: &str, to: &str) -> Resul
             row.query
         ));
     }
-
-    // The query result is the final row (the join formula, or the sole leaf);
-    // the earlier rows are just translation scaffolding, so we only emit this one.
     let result_row = queries.last().map(|r| r.row_id.clone());
     let bucket = queries.last().map_or(DEFAULT_QUANTIZATION_MS, |r| r.quantization);
-
     let body = MetricsRequest {
         queries,
         time_range: TimeRange::begin_bounded(from, to),
     };
     let value = session.metrics_query(&body)?;
-    // Buckets are stamped with their start. One that hadn't ended when the
-    // response came back is still filling in (a sum over pods comes out low),
-    // so it's unconfirmed: points after `cutoff` don't count for ranking and
-    // charts draw them dashed. A range wholly in the past has none.
     let cutoff = crate::time::now_ms() as i64 - bucket as i64;
+    Ok(Response { value, result_row, cutoff })
+}
 
+/// `sumo metrics`: run the query and print its rows.
+pub fn run(session: &Session, args: &MetricsArgs, from: &str, to: &str) -> Result<()> {
+    let q = &args.q;
+    let src = read_query(&q.query)?;
+    let Response { value, result_row, cutoff } = execute(session, q, &src, from, to)?;
     let result_row = result_row.as_deref();
-    match args.common.output {
+    match args.out.output {
         // `raw` dumps the whole response verbatim (errors and all) — the escape
         // hatch for debugging, so we don't intercept query errors here.
         OutputFormat::Raw => {
@@ -131,43 +142,45 @@ pub fn run(session: &Session, args: &MetricsArgs, from: &str, to: &str) -> Resul
         // Wide CSV: group points into series (timestamp column + one per series).
         OutputFormat::Csv => {
             check_query_errors(&value)?;
-            let series = collect_series(&value, result_row, args.top, args.rank, cutoff, session);
+            let series = collect_series(&value, result_row, q.top, q.rank, cutoff, session);
             write_wide_csv(&series)?;
         }
         // json/jsonl emit flat rows; --top filters to the top series first.
         OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Logfmt => {
             check_query_errors(&value)?;
-            let rows = match args.top {
+            let rows = match q.top {
                 Some(top) => series_to_rows(
-                    &collect_series(&value, result_row, Some(top), args.rank, cutoff, session),
-                    args.common.limit,
+                    &collect_series(&value, result_row, Some(top), q.rank, cutoff, session),
+                    args.out.limit,
                 ),
-                None => flatten(&value, args.common.limit, result_row),
+                None => flatten(&value, args.out.limit, result_row),
             };
             if rows.is_empty() {
                 session.log("no series parsed from response; try --output raw to inspect it");
             }
-            emit(&rows, args.common.output)?;
-        }
-        OutputFormat::Svg | OutputFormat::Html => {
-            let (lines, note) =
-                chart_lines(&value, result_row, args, cutoff, crate::chart::DEFAULT_TOP)?;
-            let meta = crate::chart::Meta {
-                tz: &args.common.tz,
-                title: &src.split_whitespace().collect::<Vec<_>>().join(" "),
-                sumo: if args.raw { Vec::new() } else { sumo_rows(args, &src)? },
-                note,
-                units: args.units,
-                cutoff,
-            };
-            let out = if args.common.output == OutputFormat::Svg {
-                crate::chart::svg(&lines, &meta)?
-            } else {
-                crate::chart::html(&lines, &meta)?
-            };
-            print!("{out}");
+            emit(&rows, args.out.output)?;
         }
     }
+    Ok(())
+}
+
+/// `sumo chart`: run the query and print an HTML chart of it.
+pub fn chart(session: &Session, args: &ChartArgs, from: &str, to: &str) -> Result<()> {
+    let q = &args.q;
+    let src = read_query(&q.query)?;
+    let Response { value, result_row, cutoff } = execute(session, q, &src, from, to)?;
+    let (lines, note) = chart_lines(&value, result_row.as_deref(), q, cutoff, crate::chart::DEFAULT_TOP)?;
+    let meta = crate::chart::Meta {
+        tz: &args.common.tz,
+        title: &src.split_whitespace().collect::<Vec<_>>().join(" "),
+        sumo: if q.raw { Vec::new() } else { sumo_rows(q, &src)? },
+        note,
+        units: args.units,
+        cutoff,
+        hlines: &args.hline,
+        vlines: &args.vline,
+    };
+    print!("{}", crate::chart::html(&lines, &meta)?);
     Ok(())
 }
 
@@ -177,7 +190,7 @@ pub fn run(session: &Session, args: &MetricsArgs, from: &str, to: &str) -> Resul
 fn chart_lines(
     value: &Value,
     result_row: Option<&str>,
-    args: &MetricsArgs,
+    q: &MetricsQuery,
     cutoff: i64,
     default_top: usize,
 ) -> Result<(Vec<crate::chart::Line>, Option<String>)> {
@@ -186,11 +199,11 @@ fn chart_lines(
     check_query_errors(value)?;
     let mut series = group_series(value, result_row);
     let total = series.len();
-    let k = args.top.unwrap_or(default_top);
-    let rank = args.rank.as_str();
-    let hidden = apply_top(&mut series, k, args.rank, cutoff);
+    let k = q.top.unwrap_or(default_top);
+    let rank = q.rank.as_str();
+    let hidden = apply_top(&mut series, k, q.rank, cutoff);
     if hidden > 0 {
-        if args.top.is_some() {
+        if q.top.is_some() {
             eprintln!("[sumo] --top {k}: showing top {k} of {total} series by {rank} ({hidden} hidden)");
         } else {
             eprintln!(
@@ -438,15 +451,15 @@ fn write_wide_csv(series: &[Series]) -> Result<()> {
 /// UI applies a default `quantize to 5s` first, then re-quantizes). This form
 /// pastes directly into the UI; the API path (see `run`) uses the request-level
 /// `quantization` field instead, since it rejects the operator in the query.
-pub fn explain(args: &MetricsArgs) -> Result<()> {
-    for row in sumo_rows(args, &read_query(&args.query)?)? {
+pub fn explain(q: &MetricsQuery) -> Result<()> {
+    for row in sumo_rows(q, &read_query(&q.query)?)? {
         println!("{row}");
     }
     Ok(())
 }
 
 /// The Sumo rows for a query as `--explain` prints them (`A = ...`).
-fn sumo_rows(args: &MetricsArgs, src: &str) -> Result<Vec<String>> {
+fn sumo_rows(args: &MetricsQuery, src: &str) -> Result<Vec<String>> {
     // --raw isn't transpiled, so just echo what will be sent.
     if args.raw {
         return Ok(assemble(args, src)?
@@ -494,7 +507,7 @@ fn sumo_rows(args: &MetricsArgs, src: &str) -> Result<Vec<String>> {
 /// Build the metrics rows to send. With `--raw` the query goes through verbatim
 /// as a single row; otherwise it's transpiled from PromQL, with each row's
 /// bucket size from its `[range]` window (overridable by `-q`, else 1m).
-fn assemble(args: &MetricsArgs, src: &str) -> Result<Vec<MetricsRow>> {
+fn assemble(args: &MetricsQuery, src: &str) -> Result<Vec<MetricsRow>> {
     let rollup = args.rollup.as_api_str();
     let explicit = args.quantization.map(|q| q.0);
 
