@@ -173,7 +173,7 @@ pub fn chart(session: &Session, args: &ChartArgs, from: &str, to: &str) -> Resul
     let meta = crate::chart::Meta {
         tz: &args.common.tz,
         title: &src.split_whitespace().collect::<Vec<_>>().join(" "),
-        sumo: if q.raw { Vec::new() } else { sumo_rows(q, &src)? },
+        sumo: if q.promql { sumo_rows(q, &src)? } else { Vec::new() },
         note,
         units: args.units,
         cutoff,
@@ -460,8 +460,8 @@ pub fn explain(q: &MetricsQuery) -> Result<()> {
 
 /// The Sumo rows for a query as `--explain` prints them (`A = ...`).
 fn sumo_rows(args: &MetricsQuery, src: &str) -> Result<Vec<String>> {
-    // --raw isn't transpiled, so just echo what will be sent.
-    if args.raw {
+    // Native queries aren't transpiled, so just echo what will be sent.
+    if !args.promql {
         return Ok(assemble(args, src)?
             .into_iter()
             .map(|row| {
@@ -504,14 +504,14 @@ fn sumo_rows(args: &MetricsQuery, src: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Build the metrics rows to send. With `--raw` the query goes through verbatim
-/// as a single row; otherwise it's transpiled from PromQL, with each row's
-/// bucket size from its `[range]` window (overridable by `-q`, else 1m).
+/// Build the metrics rows to send. A native query goes through verbatim as a
+/// single row; with `--promql` it's transpiled, with each row's bucket size from
+/// its `[range]` window (overridable by `-q`, else 1m).
 fn assemble(args: &MetricsQuery, src: &str) -> Result<Vec<MetricsRow>> {
     let rollup = args.rollup.as_api_str();
     let explicit = args.quantization.map(|q| q.0);
 
-    if args.raw {
+    if !args.promql {
         let query = src.trim();
         if query.is_empty() {
             bail!("empty query");

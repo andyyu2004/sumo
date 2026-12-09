@@ -72,35 +72,35 @@ message's `_raw` field.
 
 ### `sumo metrics` and `sumo chart` options
 
-`sumo metrics` takes a **PromQL** query and transpiles it to Sumo's
-[metrics query syntax](https://www.sumologic.com/help/docs/metrics/metrics-queries/metrics-explorer/)
-(`metric=... | rate | sum`). For anything the transpiler can't express, `--raw`
-passes a native Sumo metrics query straight through.
+`sumo metrics` takes a native Sumo
+[metrics query](https://www.sumologic.com/help/docs/metrics/metrics-queries/metrics-explorer/)
+(`metric=... | rate | sum`) and sends it as-is. With `--promql` it takes a
+**PromQL** query instead and transpiles it.
 
 | Option              | Description                                                        |
 | ------------------- | ------------------------------------------------------------------ |
-| `--raw`             | Send the query verbatim as native Sumo metrics syntax (skip PromQL). |
-| `-q, --quantization <D>` | Bucket size (`15s`/`1m`/`5m`). Required lever for `--raw`; overrides the inferred window for PromQL. |
-| `--explain`         | Print the translated Sumo rows (with quantization) without running them. |
+| `--promql`          | Treat the query as PromQL and transpile it to Sumo metrics syntax. |
+| `-q, --quantization <D>` | Bucket size (`15s`/`1m`/`5m`). Default `1m`; with `--promql` it overrides the inferred window. |
+| `--explain`         | Print the Sumo rows (with quantization) without running them. |
 | `--top <N>`         | Keep only the N highest-ranked series (charts have many series). |
 | `--rank <R>`        | What `--top` ranks by: `peak` (default), `avg`, `latest`, or `change` (max − min). Charts list series in this order. |
 | `--rollup <R>`      | Rollup used when quantizing: `avg` (default), `sum`, `min`, `max`, `count`. |
 
-**`--raw`** bypasses the transpiler for queries it rejects (general regex,
-`histogram_quantile`, `topk`, and other Sumo-native operators). The query is
-sent as a single row; since there's no PromQL `[range]`, set the bucket size
-with `-q` (default `1m`). Query errors from the API are surfaced with the
-offending token, e.g.:
+A native query is sent as a single row, with the bucket size from `-q`
+(default `1m`). Query errors from the API are surfaced with the offending
+token, e.g.:
 
 ```sh
-$ sumo metrics --raw 'metric=cpu | rate | topk(3, sum by pod)' -q 5m
+$ sumo metrics 'metric=cpu | rate | topk(3, sum by pod)' -q 5m
 error: metrics query error:
 [1.24] failure: ')' expected but 'b' found.
 metric=cpu | rate | topk(3, sum by pod)
                            ^
 ```
 
-Vector expressions become query rows (`A`, `B`, `C`… — one per selector) and
+#### PromQL
+
+With `--promql`, vector expressions become query rows (`A`, `B`, `C`… — one per selector) and
 the surrounding arithmetic/comparisons become a **join/formula** row referencing
 them (e.g. `#A / #B`). Results are flattened to one JSON row per data point,
 tagged with `rowId`, the metric name, and each dimension. Because the Metrics
@@ -109,7 +109,7 @@ JSON response for inspection. Use `--explain` to preview the translation without
 hitting the API (no credentials needed):
 
 ```sh
-$ sumo metrics --explain \
+$ sumo metrics --promql --explain \
     'sum by (pod)(rate(container_cpu_cfs_throttled_periods_total[5m]))
      / sum by (pod)(rate(container_cpu_cfs_periods_total[5m])) * 100 > 15'
 A = metric=container_cpu_cfs_throttled_periods_total | quantize to 5m | rate | sum by pod
@@ -161,7 +161,7 @@ self-contained page with an interactive line chart, one line per series, times
 in `--tz`:
 
 ```sh
-sumo chart 'sum by (pod)(container_memory_working_set_bytes{namespace="x"})' \
+sumo chart 'metric=container_memory_working_set_bytes namespace=x | sum by pod' \
   -f -6h --rank change --hline 3Gi=limit --event 2026-12-08T00:26:37Z=OOMKill \
   > mem.html && open mem.html
 ```
@@ -172,8 +172,8 @@ sumo chart 'sum by (pod)(container_memory_working_set_bytes{namespace="x"})' \
 | `--vline <T[=LABEL]>`    | Vertical line at a time, e.g. `2026-12-08T00:26:37Z=OOMKill`. ISO-8601 with a zone, epoch-ms, or relative (`-2h`). Alias `--event`. Repeatable. |
 | `--units <U>`            | Value suffixes: `binary` (default, `Gi`) or `decimal` (`G`, as the Sumo UI). |
 
-- The page shows the PromQL and the Sumo rows it became (as `--explain` prints
-  them), the chart, and a Latest/Min/Max table. Hover the plot to see the
+- The page shows the query (and with `--promql`, the Sumo rows it became, as
+  `--explain` prints them), the chart, and a Latest/Min/Max table. Hover the plot to see the
   nearest line's label, time and value; click a table row to hide or show its
   line (the y axis rescales).
 - Without `--top` it keeps the top 20 by `--rank`; with more, the table lists
@@ -199,7 +199,7 @@ charts itself; it hands off to whatever you already use. [YouPlot](https://githu
 (`uplot`) draws them in the terminal:
 
 ```sh
-sumo metrics --top 8 \
+sumo metrics --promql --top 8 \
   'sum by (pod)(rate(container_cpu_cfs_throttled_periods_total[5m]))
    / sum by (pod)(rate(container_cpu_cfs_periods_total[5m])) * 100' \
   --from -3h -o csv \
@@ -238,11 +238,14 @@ sumo logs 'error | limit 50' -o jsonl | jq .
 # Explicit absolute time range
 sumo logs '*' --from 2026-07-01T00:00:00 --to 2026-07-01T01:00:00 --tz UTC
 
-# Single metrics query (PromQL)
-sumo metrics 'avg(rate(CPU_Idle[1m]))' --from -1h
+# Single metrics query
+sumo metrics 'metric=CPU_Idle | rate | avg' --from -1h
 
-# Percentage of CFS periods throttled, filtered to > 0.01
-sumo metrics --from -1h \
+# The same in PromQL
+sumo metrics --promql 'avg(rate(CPU_Idle[1m]))' --from -1h
+
+# Percentage of CFS periods throttled, filtered to > 0.01 (PromQL)
+sumo metrics --promql --from -1h \
   'sum by (pod)(rate(container_cpu_cfs_throttled_periods_total[5m]))
    / sum by (pod)(rate(container_cpu_cfs_periods_total[5m])) * 100 > 0.01'
 ```

@@ -148,17 +148,16 @@ pub struct ChartArgs {
 /// The metrics query, shared by `metrics` and `chart`.
 #[derive(Args, Debug)]
 pub struct MetricsQuery {
-    /// A PromQL query, transpiled to Sumo metrics syntax. Bucket size comes from
-    /// the query's `[range]` windows (rangeless selectors default to 1m). With
-    /// --raw, this is instead a native Sumo metrics query. If omitted, the query
-    /// is read from stdin.
+    /// A native Sumo metrics query, sent as a single row. With --promql, a
+    /// PromQL query transpiled to Sumo metrics syntax instead. If omitted, the
+    /// query is read from stdin.
     pub query: Option<String>,
 
-    /// Send the query to the Metrics Query API verbatim as native Sumo metrics
-    /// syntax, bypassing the PromQL transpiler. Use for queries the transpiler
-    /// can't express (general regex, histogram_quantile, Sumo-only operators).
+    /// Treat the query as PromQL and transpile it to Sumo metrics syntax. Bucket
+    /// size then comes from the query's `[range]` windows (rangeless selectors
+    /// default to 1m).
     #[arg(long)]
-    pub raw: bool,
+    pub promql: bool,
 
     /// Keep only the N highest-ranked series (see --rank); metrics have many
     /// series and this makes charts readable. Ignored by `metrics -o raw`;
@@ -170,9 +169,8 @@ pub struct MetricsQuery {
     #[arg(long, value_enum, default_value_t = Rank::Peak)]
     pub rank: Rank,
 
-    /// Quantization (bucket) size: s/m/h/d, e.g. 15s, 1m, 5m. Required lever for
-    /// --raw (default 1m); for PromQL it overrides the window inferred from
-    /// `[range]`.
+    /// Quantization (bucket) size: s/m/h/d, e.g. 15s, 1m, 5m. Default 1m; with
+    /// --promql it overrides the window inferred from `[range]`.
     #[arg(short = 'q', long)]
     pub quantization: Option<crate::time::Millis>,
 
