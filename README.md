@@ -87,7 +87,11 @@ message's `_raw` field.
 | `--rollup <R>`      | Rollup used when quantizing: `avg` (default), `sum`, `min`, `max`, `count`. |
 
 A native query is sent as a single row, with the bucket size from `-q`
-(default `1m`). Query errors from the API are surfaced with the offending
+(default `1m`). Pass several queries to send several rows (A, B, …) and get
+them all back, e.g. `sumo chart 'metric=container_memory_rss | sum'
+'metric=container_memory_working_set_bytes | sum'`; a row may reference earlier
+ones (`'#A / #B'`). A row with no data is a warning unless every row is empty.
+Query errors from the API are surfaced with the offending
 token, e.g.:
 
 ```sh

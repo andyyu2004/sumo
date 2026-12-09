@@ -103,10 +103,10 @@ struct Response {
 }
 
 /// Assemble the rows and run them as a single synchronous POST.
-fn execute(session: &Session, q: &MetricsQuery, src: &str, from: &str, to: &str) -> Result<Response> {
+fn execute(session: &Session, q: &MetricsQuery, src: &[String], from: &str, to: &str) -> Result<Response> {
     let queries = assemble(q, src)?;
     if queries.is_empty() {
-        bail!("no metrics query: pass one as an argument, via --row, or on stdin");
+        bail!("no metrics query: pass one as an argument or on stdin");
     }
     for row in &queries {
         session.log(&format!(
@@ -116,7 +116,11 @@ fn execute(session: &Session, q: &MetricsQuery, src: &str, from: &str, to: &str)
             row.query
         ));
     }
-    let result_row = queries.last().map(|r| r.row_id.clone());
+    let result_row = if q.promql || queries.len() == 1 {
+        queries.last().map(|r| r.row_id.clone())
+    } else {
+        None
+    };
     let bucket = queries.last().map_or(DEFAULT_QUANTIZATION_MS, |r| r.quantization);
     let body = MetricsRequest {
         queries,
@@ -172,8 +176,12 @@ pub fn chart(session: &Session, args: &ChartArgs, from: &str, to: &str) -> Resul
     let (lines, note) = chart_lines(&value, result_row.as_deref(), q, cutoff, crate::chart::DEFAULT_TOP)?;
     let meta = crate::chart::Meta {
         tz: &args.common.tz,
-        title: &src.split_whitespace().collect::<Vec<_>>().join(" "),
-        sumo: if q.promql { sumo_rows(q, &src)? } else { Vec::new() },
+        title: &src
+            .iter()
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+            .join(" ; "),
+        sumo: if q.promql || src.len() > 1 { sumo_rows(q, &src)? } else { Vec::new() },
         note,
         units: args.units,
         cutoff,
@@ -238,6 +246,24 @@ fn check_query_errors(value: &Value) -> Result<()> {
             .and_then(Value::as_array)
             .map_or(&[][..], |a| a),
         _ => &[],
+    };
+    // A row with no data is reported as an error, but other rows' results still
+    // come back: warn about it unless every row is empty.
+    let no_results = |e: &&Value| e.get("code").and_then(Value::as_str) == Some("metrics:row_no_results");
+    let rows = value
+        .get("queryResult")
+        .or_else(|| value.get("response"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let empty: Vec<&Value> = list.iter().filter(no_results).collect();
+    let list: Vec<&Value> = if !empty.is_empty() && empty.len() < rows {
+        for e in &empty {
+            let row = e.get("meta").and_then(|m| m.get("rowId")).and_then(Value::as_str).unwrap_or("?");
+            eprintln!("[sumo] warning: row {row}: no results");
+        }
+        list.iter().filter(|e| !no_results(e)).collect()
+    } else {
+        list.iter().collect()
     };
     if list.is_empty() {
         return Ok(());
@@ -348,7 +374,10 @@ fn series_labels(series: &[Series]) -> Vec<String> {
             } else {
                 distinguishing
                     .iter()
-                    .map(|k| format!("{k}={}", s.dims.get(*k).map(String::as_str).unwrap_or("")))
+                    .map(|k| {
+                        let v = s.dims.get(*k).map(String::as_str).unwrap_or("");
+                        if k.as_str() == "rowId" { v.to_string() } else { format!("{k}={v}") }
+                    })
                     .collect::<Vec<_>>()
                     .join(";")
             }
@@ -366,8 +395,11 @@ fn group_series(value: &Value, result_row: Option<&str>) -> Vec<Series> {
             .remove("timestamp")
             .and_then(|t| t.parse().ok())
             .unwrap_or(0);
-        // The remaining fields (minus the constant rowId) identify the series.
-        row.remove("rowId");
+        // The remaining fields identify the series; rowId only matters when
+        // several rows are shown.
+        if result_row.is_some() {
+            row.remove("rowId");
+        }
         by_key.entry(row).or_default().push((ts, value));
     }
     by_key
@@ -459,7 +491,7 @@ pub fn explain(q: &MetricsQuery) -> Result<()> {
 }
 
 /// The Sumo rows for a query as `--explain` prints them (`A = ...`).
-fn sumo_rows(args: &MetricsQuery, src: &str) -> Result<Vec<String>> {
+fn sumo_rows(args: &MetricsQuery, src: &[String]) -> Result<Vec<String>> {
     // Native queries aren't transpiled, so just echo what will be sent.
     if !args.promql {
         return Ok(assemble(args, src)?
@@ -475,7 +507,7 @@ fn sumo_rows(args: &MetricsQuery, src: &str) -> Result<Vec<String>> {
             .collect());
     }
 
-    let t = promql::transpile(src)?;
+    let t = promql::transpile(promql_source(src)?)?;
     let using = args.rollup.as_quantize_using();
     let explicit = args.quantization.map(|q| q.0);
 
@@ -504,27 +536,41 @@ fn sumo_rows(args: &MetricsQuery, src: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Build the metrics rows to send. A native query goes through verbatim as a
-/// single row; with `--promql` it's transpiled, with each row's bucket size from
-/// its `[range]` window (overridable by `-q`, else 1m).
-fn assemble(args: &MetricsQuery, src: &str) -> Result<Vec<MetricsRow>> {
+/// The single PromQL query; --promql doesn't take several.
+fn promql_source(src: &[String]) -> Result<&str> {
+    match src {
+        [one] => Ok(one),
+        _ => bail!("--promql takes one query, got {}", src.len()),
+    }
+}
+
+/// Build the metrics rows to send. Native queries go through verbatim, one row
+/// each; with `--promql` the query is transpiled, with each row's bucket size
+/// from its `[range]` window (overridable by `-q`, else 1m).
+fn assemble(args: &MetricsQuery, src: &[String]) -> Result<Vec<MetricsRow>> {
     let rollup = args.rollup.as_api_str();
     let explicit = args.quantization.map(|q| q.0);
 
     if !args.promql {
-        let query = src.trim();
-        if query.is_empty() {
-            bail!("empty query");
-        }
-        return Ok(vec![MetricsRow {
-            row_id: row_id(0)?,
-            query: query.to_string(),
-            quantization: explicit.unwrap_or(DEFAULT_QUANTIZATION_MS),
-            rollup,
-        }]);
+        return src
+            .iter()
+            .enumerate()
+            .map(|(i, query)| {
+                let query = query.trim();
+                if query.is_empty() {
+                    bail!("empty query");
+                }
+                Ok(MetricsRow {
+                    row_id: row_id(i)?,
+                    query: query.to_string(),
+                    quantization: explicit.unwrap_or(DEFAULT_QUANTIZATION_MS),
+                    rollup,
+                })
+            })
+            .collect();
     }
 
-    let t = promql::transpile(&src)?;
+    let t = promql::transpile(promql_source(src)?)?;
     let mut rows: Vec<MetricsRow> = Vec::new();
     for leaf in &t.rows {
         // Precedence: explicit -q, else the row's own `[range]`, else default.
@@ -552,10 +598,10 @@ fn assemble(args: &MetricsQuery, src: &str) -> Result<Vec<MetricsRow>> {
     Ok(rows)
 }
 
-/// The query source: the positional argument, or one piped on stdin.
-fn read_query(query: &Option<String>) -> Result<String> {
-    if let Some(q) = query {
-        return Ok(q.clone());
+/// The query sources: the positional arguments, or one piped on stdin.
+fn read_query(query: &[String]) -> Result<Vec<String>> {
+    if !query.is_empty() {
+        return Ok(query.to_vec());
     }
     if std::io::stdin().is_terminal() {
         bail!("no query given: pass one as an argument or pipe it on stdin");
@@ -564,7 +610,7 @@ fn read_query(query: &Option<String>) -> Result<String> {
     std::io::stdin()
         .read_to_string(&mut buf)
         .context("failed to read query from stdin")?;
-    Ok(buf)
+    Ok(vec![buf])
 }
 
 /// The bucket size shared by every leaf row, or the default if they disagree

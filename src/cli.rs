@@ -148,10 +148,11 @@ pub struct ChartArgs {
 /// The metrics query, shared by `metrics` and `chart`.
 #[derive(Args, Debug)]
 pub struct MetricsQuery {
-    /// A native Sumo metrics query, sent as a single row. With --promql, a
-    /// PromQL query transpiled to Sumo metrics syntax instead. If omitted, the
-    /// query is read from stdin.
-    pub query: Option<String>,
+    /// Native Sumo metrics queries, one row each (A, B, …); every row is
+    /// returned, and a row may reference earlier ones (`#A / #B`). With
+    /// --promql, a single PromQL query transpiled to Sumo metrics syntax
+    /// instead. If omitted, one query is read from stdin.
+    pub query: Vec<String>,
 
     /// Treat the query as PromQL and transpile it to Sumo metrics syntax. Bucket
     /// size then comes from the query's `[range]` windows (rangeless selectors
