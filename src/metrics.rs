@@ -1,7 +1,6 @@
 //! Metrics query: the Metrics Query API request/response, row assembly (manual
 //! or PromQL-transpiled), and flattening the response into rows.
 
-use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read};
 use std::time::Duration;
@@ -10,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::cli::{MetricsArgs, OutputFormat};
+use crate::cli::{MetricsArgs, OutputFormat, Rank};
 use crate::output::{ResultRow, emit};
 use crate::promql;
 use crate::session::Session;
@@ -92,7 +91,8 @@ const DEFAULT_QUANTIZATION_MS: u64 = 60_000;
 
 /// Run a metrics query: assemble rows, then a single synchronous POST.
 pub fn run(session: &Session, args: &MetricsArgs, from: &str, to: &str) -> Result<()> {
-    let queries = assemble(args)?;
+    let src = read_query(&args.query)?;
+    let queries = assemble(args, &src)?;
     if queries.is_empty() {
         bail!("no metrics query: pass one as an argument, via --row, or on stdin");
     }
@@ -108,12 +108,18 @@ pub fn run(session: &Session, args: &MetricsArgs, from: &str, to: &str) -> Resul
     // The query result is the final row (the join formula, or the sole leaf);
     // the earlier rows are just translation scaffolding, so we only emit this one.
     let result_row = queries.last().map(|r| r.row_id.clone());
+    let bucket = queries.last().map_or(DEFAULT_QUANTIZATION_MS, |r| r.quantization);
 
     let body = MetricsRequest {
         queries,
         time_range: TimeRange::begin_bounded(from, to),
     };
     let value = session.metrics_query(&body)?;
+    // Buckets are stamped with their start. One that hadn't ended when the
+    // response came back is still filling in (a sum over pods comes out low),
+    // so it's unconfirmed: points after `cutoff` don't count for ranking and
+    // charts draw them dashed. A range wholly in the past has none.
+    let cutoff = crate::time::now_ms() as i64 - bucket as i64;
 
     let result_row = result_row.as_deref();
     match args.common.output {
@@ -125,7 +131,7 @@ pub fn run(session: &Session, args: &MetricsArgs, from: &str, to: &str) -> Resul
         // Wide CSV: group points into series (timestamp column + one per series).
         OutputFormat::Csv => {
             check_query_errors(&value)?;
-            let series = collect_series(&value, result_row, args.top, session);
+            let series = collect_series(&value, result_row, args.top, args.rank, cutoff, session);
             write_wide_csv(&series)?;
         }
         // json/jsonl emit flat rows; --top filters to the top series first.
@@ -133,7 +139,7 @@ pub fn run(session: &Session, args: &MetricsArgs, from: &str, to: &str) -> Resul
             check_query_errors(&value)?;
             let rows = match args.top {
                 Some(top) => series_to_rows(
-                    &collect_series(&value, result_row, Some(top), session),
+                    &collect_series(&value, result_row, Some(top), args.rank, cutoff, session),
                     args.common.limit,
                 ),
                 None => flatten(&value, args.common.limit, result_row),
@@ -143,8 +149,70 @@ pub fn run(session: &Session, args: &MetricsArgs, from: &str, to: &str) -> Resul
             }
             emit(&rows, args.common.output)?;
         }
+        OutputFormat::Svg | OutputFormat::Html => {
+            let (lines, note) =
+                chart_lines(&value, result_row, args, cutoff, crate::chart::DEFAULT_TOP)?;
+            let meta = crate::chart::Meta {
+                tz: &args.common.tz,
+                title: &src.split_whitespace().collect::<Vec<_>>().join(" "),
+                sumo: if args.raw { Vec::new() } else { sumo_rows(args, &src)? },
+                note,
+                units: args.units,
+                cutoff,
+            };
+            let out = if args.common.output == OutputFormat::Svg {
+                crate::chart::svg(&lines, &meta)?
+            } else {
+                crate::chart::html(&lines, &meta)?
+            };
+            print!("{out}");
+        }
     }
     Ok(())
+}
+
+/// Series for a chart: `--top` if given, else capped at `default_top` with a
+/// warning, labelled by their distinguishing dimensions. Also returns a note
+/// like "top 8 of 2245 series" when some were dropped.
+fn chart_lines(
+    value: &Value,
+    result_row: Option<&str>,
+    args: &MetricsArgs,
+    cutoff: i64,
+    default_top: usize,
+) -> Result<(Vec<crate::chart::Line>, Option<String>)> {
+    use crate::chart::Line;
+
+    check_query_errors(value)?;
+    let mut series = group_series(value, result_row);
+    let total = series.len();
+    let k = args.top.unwrap_or(default_top);
+    let rank = args.rank.as_str();
+    let hidden = apply_top(&mut series, k, args.rank, cutoff);
+    if hidden > 0 {
+        if args.top.is_some() {
+            eprintln!("[sumo] --top {k}: showing top {k} of {total} series by {rank} ({hidden} hidden)");
+        } else {
+            eprintln!(
+                "[sumo] warning: {total} series; charting the top {k} by {rank} ({hidden} hidden, pass --top to change)"
+            );
+        }
+    }
+    let note = (hidden > 0).then(|| format!("top {k} of {total} series by {rank}"));
+    let labels = series_labels(&series);
+    let lines = labels
+        .into_iter()
+        .zip(&series)
+        .map(|(label, s)| Line {
+            label,
+            points: s
+                .points
+                .iter()
+                .filter_map(|(t, v)| v.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| (*t, v)))
+                .collect(),
+        })
+        .collect();
+    Ok((lines, note))
 }
 
 /// Surface query errors the API reports in the response body. `errors` is a
@@ -175,16 +243,25 @@ fn check_query_errors(value: &Value) -> Result<()> {
     bail!("metrics query error:\n{}", messages.join("\n"));
 }
 
-/// Group response points into series, keeping only the top-N by peak if asked.
+/// Group response points into series, keeping only the top-N by `rank` if asked.
 fn collect_series(
     value: &Value,
     result_row: Option<&str>,
     top: Option<usize>,
+    rank: Rank,
+    cutoff: i64,
     session: &Session,
 ) -> Vec<Series> {
     let mut series = group_series(value, result_row);
     if let Some(top) = top {
-        apply_top(&mut series, top);
+        let total = series.len();
+        let hidden = apply_top(&mut series, top, rank, cutoff);
+        if hidden > 0 {
+            eprintln!(
+                "[sumo] --top {top}: showing top {top} of {total} series by {} ({hidden} hidden)",
+                rank.as_str()
+            );
+        }
     }
     if series.is_empty() {
         session.log("no series parsed from response; try --output raw to inspect it");
@@ -196,17 +273,35 @@ fn collect_series(
 struct Series {
     dims: ResultRow,
     points: Box<[(i64, String)]>,
-    cached_peak: OnceCell<f64>,
 }
 
 impl Series {
-    fn peak(&self) -> f64 {
-        *self.cached_peak.get_or_init(|| {
+    /// The series' score under `rank`, from points up to `cutoff` (falling
+    /// back to all of them if none are that old); series with no numeric
+    /// points score lowest.
+    fn score(&self, rank: Rank, cutoff: i64) -> f64 {
+        let numeric = |confirmed_only: bool| -> Vec<f64> {
             self.points
                 .iter()
-                .filter_map(|(_, v)| v.parse::<f64>().ok())
-                .fold(f64::NEG_INFINITY, f64::max)
-        })
+                .filter(|(t, _)| !confirmed_only || *t <= cutoff)
+                .filter_map(|(_, v)| v.parse::<f64>().ok().filter(|v| v.is_finite()))
+                .collect()
+        };
+        let mut values = numeric(true);
+        if values.is_empty() {
+            values = numeric(false);
+        }
+        if values.is_empty() {
+            return f64::NEG_INFINITY;
+        }
+        let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let min = values.iter().copied().fold(f64::INFINITY, f64::min);
+        match rank {
+            Rank::Peak => max,
+            Rank::Avg => values.iter().sum::<f64>() / values.len() as f64,
+            Rank::Latest => values[values.len() - 1],
+            Rank::Change => max - min,
+        }
     }
 }
 
@@ -269,23 +364,20 @@ fn group_series(value: &Value, result_row: Option<&str>) -> Vec<Series> {
             Series {
                 dims,
                 points: points.into_boxed_slice(),
-                cached_peak: OnceCell::new(),
             }
         })
         .collect()
 }
 
-/// Keep the `n` highest-peak series, reporting how many were dropped.
-fn apply_top(series: &mut Vec<Series>, k: usize) {
-    series.sort_by(|a, b| b.peak().total_cmp(&a.peak()));
-    if series.len() > k {
-        eprintln!(
-            "[sumo] --top {k}: showing top {k} of {} series by peak value ({} hidden)",
-            series.len(),
-            series.len() - k
-        );
-        series.truncate(k);
-    }
+/// Sort series by `rank` (ignoring points after `cutoff`), highest first, and
+/// keep the top `k`; returns how many were dropped.
+fn apply_top(series: &mut Vec<Series>, k: usize, rank: Rank, cutoff: i64) -> usize {
+    let mut scored: Vec<(f64, Series)> =
+        series.drain(..).map(|s| (s.score(rank, cutoff), s)).collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let hidden = scored.len().saturating_sub(k);
+    series.extend(scored.into_iter().take(k).map(|(_, s)| s));
+    hidden
 }
 
 /// Reconstruct flat rows (dims + timestamp + value) from series, capped at `limit`.
@@ -347,55 +439,64 @@ fn write_wide_csv(series: &[Series]) -> Result<()> {
 /// pastes directly into the UI; the API path (see `run`) uses the request-level
 /// `quantization` field instead, since it rejects the operator in the query.
 pub fn explain(args: &MetricsArgs) -> Result<()> {
+    for row in sumo_rows(args, &read_query(&args.query)?)? {
+        println!("{row}");
+    }
+    Ok(())
+}
+
+/// The Sumo rows for a query as `--explain` prints them (`A = ...`).
+fn sumo_rows(args: &MetricsArgs, src: &str) -> Result<Vec<String>> {
     // --raw isn't transpiled, so just echo what will be sent.
     if args.raw {
-        for row in assemble(args)? {
-            println!(
-                "{} = {}    [quantize {}]",
-                row.row_id,
-                row.query,
-                promql::fmt_duration(Duration::from_millis(row.quantization))
-            );
-        }
-        return Ok(());
+        return Ok(assemble(args, src)?
+            .into_iter()
+            .map(|row| {
+                format!(
+                    "{} = {}    [quantize {}]",
+                    row.row_id,
+                    row.query,
+                    promql::fmt_duration(Duration::from_millis(row.quantization))
+                )
+            })
+            .collect());
     }
 
-    let src = read_query(&args.query)?;
-    let t = promql::transpile(&src)?;
+    let t = promql::transpile(src)?;
     let using = args.rollup.as_quantize_using();
     let explicit = args.quantization.map(|q| q.0);
 
+    let mut out = Vec::new();
     for (i, leaf) in t.rows.iter().enumerate() {
         let ms = explicit
             .or_else(|| leaf.range.map(|d| d.as_millis() as u64))
             .unwrap_or(DEFAULT_QUANTIZATION_MS);
         let interval = promql::fmt_duration(Duration::from_millis(ms));
-        println!(
+        out.push(format!(
             "{} = {}",
             crate::sumoql::row_letter(i),
             leaf.query.to_ui(&interval, using)
-        );
+        ));
     }
     // The join row references already-quantized rows and has no selector of its
     // own, so it takes no quantize operator — but it does take `along` to match
     // series by label instead of cross-joining.
     if t.formula.as_bare_row().is_none() {
-        println!(
+        out.push(format!(
             "{} = {}",
             crate::sumoql::row_letter(t.rows.len()),
             t.formula.render_join(&t.along)
-        );
+        ));
     }
-    Ok(())
+    Ok(out)
 }
 
 /// Build the metrics rows to send. With `--raw` the query goes through verbatim
 /// as a single row; otherwise it's transpiled from PromQL, with each row's
 /// bucket size from its `[range]` window (overridable by `-q`, else 1m).
-fn assemble(args: &MetricsArgs) -> Result<Vec<MetricsRow>> {
+fn assemble(args: &MetricsArgs, src: &str) -> Result<Vec<MetricsRow>> {
     let rollup = args.rollup.as_api_str();
     let explicit = args.quantization.map(|q| q.0);
-    let src = read_query(&args.query)?;
 
     if args.raw {
         let query = src.trim();
@@ -602,4 +703,49 @@ fn num_array(v: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn series(name: &str, values: &[f64]) -> Series {
+        let mut dims = ResultRow::new();
+        dims.insert("pod".to_string(), name.to_string());
+        Series {
+            dims,
+            points: values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (i as i64 * 60_000, v.to_string()))
+                .collect(),
+        }
+    }
+
+    fn top_names(rank: Rank, k: usize) -> Vec<String> {
+        let mut s = vec![
+            series("flat-big", &[100.0, 100.0, 100.0]),
+            series("growing", &[10.0, 40.0, 70.0]),
+            series("spike", &[5.0, 120.0, 5.0]),
+        ];
+        apply_top(&mut s, k, rank, i64::MAX);
+        s.iter().map(|s| s.dims["pod"].clone()).collect()
+    }
+
+    #[test]
+    fn rank_orders_series() {
+        assert_eq!(top_names(Rank::Peak, 3), ["spike", "flat-big", "growing"]);
+        assert_eq!(top_names(Rank::Avg, 1), ["flat-big"]);
+        assert_eq!(top_names(Rank::Latest, 2), ["flat-big", "growing"]);
+        assert_eq!(top_names(Rank::Change, 2), ["spike", "growing"]);
+    }
+
+    #[test]
+    fn rank_ignores_unconfirmed_bucket() {
+        // The last bucket of "steady" is still filling in and reads low; it
+        // mustn't make "steady" look like the series that changed most.
+        let mut s = vec![series("steady", &[90.0, 90.0, 30.0]), series("moving", &[10.0, 40.0, 50.0])];
+        apply_top(&mut s, 1, Rank::Change, 60_000);
+        assert_eq!(s[0].dims["pod"], "moving");
+    }
 }

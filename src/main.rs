@@ -1,5 +1,6 @@
 //! `sumo`: a tiny CLI for querying Sumo Logic logs and metrics.
 
+mod chart;
 mod cli;
 mod logs;
 mod metrics;
@@ -26,6 +27,7 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     match &cli.command {
         Command::Logs(args) => {
+            output::check_logs_format(args.common.output)?;
             let (session, from, to) = setup(&args.common)?;
             logs::run(&session, args, &from, &to)
         }

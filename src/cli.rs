@@ -42,7 +42,8 @@ pub struct Common {
     #[arg(short, long, default_value = "now", allow_hyphen_values = true)]
     pub to: String,
 
-    /// IANA time zone used to interpret the time range.
+    /// IANA time zone used to interpret the time range (logs) and to label
+    /// chart time axes (metrics).
     #[arg(long, default_value = "UTC")]
     pub tz: String,
 
@@ -112,10 +113,15 @@ pub struct MetricsArgs {
     #[arg(long)]
     pub explain: bool,
 
-    /// Keep only the N series with the highest peak value (metrics have many
-    /// series; this makes charts readable). Applies to json/jsonl/logfmt/csv output.
+    /// Keep only the N highest-ranked series (see --rank); metrics have many
+    /// series and this makes charts readable. Applies to every output except
+    /// raw. svg/html default to the top 20.
     #[arg(long)]
     pub top: Option<usize>,
+
+    /// How --top ranks series, and the order charts list them in.
+    #[arg(long, value_enum, default_value_t = Rank::Peak)]
+    pub rank: Rank,
 
     /// Quantization (bucket) size: s/m/h/d, e.g. 15s, 1m, 5m. Required lever for
     /// --raw (default 1m); for PromQL it overrides the window inferred from
@@ -126,6 +132,11 @@ pub struct MetricsArgs {
     /// Rollup used when quantizing metrics.
     #[arg(long, value_enum, default_value_t = Rollup::Avg)]
     pub rollup: Rollup,
+
+    /// Unit suffixes on chart values (svg/html): binary (Ki, Mi, Gi) or
+    /// decimal (k, M, G, as the Sumo UI shows).
+    #[arg(long, value_enum, default_value_t = Units::Binary)]
+    pub units: Units,
 
     #[command(flatten)]
     pub common: Common,
@@ -151,6 +162,43 @@ pub enum OutputFormat {
     /// CSV. For metrics, a wide time-series table (timestamp + one column per
     /// series) ready for `uplot lines --fmt xyy -H -d,`. For logs, a flat table.
     Csv,
+    /// Metrics only: a standalone SVG line chart.
+    Svg,
+    /// Metrics only: the SVG chart in a minimal HTML page.
+    Html,
+}
+
+/// What --top ranks series by, over the queried range.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Rank {
+    /// Highest value reached.
+    Peak,
+    /// Mean value.
+    Avg,
+    /// Most recent value.
+    Latest,
+    /// Max minus min: the series that moved most, whatever their size.
+    Change,
+}
+
+impl Rank {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Rank::Peak => "peak",
+            Rank::Avg => "avg",
+            Rank::Latest => "latest",
+            Rank::Change => "change",
+        }
+    }
+}
+
+/// How chart values are abbreviated.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Units {
+    /// 1024-based: Ki, Mi, Gi.
+    Binary,
+    /// 1000-based: k, M, G.
+    Decimal,
 }
 
 /// Rollup type applied when quantizing metrics into time buckets.
