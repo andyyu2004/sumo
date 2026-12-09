@@ -3,6 +3,7 @@
 //! in the browser.
 
 use anyhow::{Result, bail};
+use std::collections::HashMap;
 
 pub use crate::cli::Units;
 
@@ -100,6 +101,22 @@ pub struct Meta<'a> {
     pub vlines: &'a [VLine],
 }
 
+/// The bucket size, so the script can draw buckets and break lines where they're
+/// missing: the commonest gap between points, since one off-schedule scrape
+/// makes a shorter gap than the rest.
+fn bucket_step(lines: &[Line]) -> i64 {
+    let mut gaps: HashMap<i64, usize> = HashMap::new();
+    for l in lines {
+        for w in l.points.windows(2) {
+            let d = w[1].0 - w[0].0;
+            if d > 0 {
+                *gaps.entry(d).or_default() += 1;
+            }
+        }
+    }
+    gaps.into_iter().max_by_key(|&(d, n)| (n, std::cmp::Reverse(d))).map_or(0, |(d, _)| d)
+}
+
 /// A self-contained HTML page whose script (`chart.js`) draws the chart into
 /// its `<svg>`: sized to the window's width (up to a cap), a Latest/Min/Max
 /// table underneath, hovering the plot shows the nearest line's label, time and
@@ -109,13 +126,7 @@ pub fn html(lines: &[Line], meta: &Meta) -> Result<String> {
     if lines.iter().all(|l| l.points.is_empty()) {
         bail!("no numeric data points to chart");
     }
-    // The bucket size, so the script can break lines where buckets are missing.
-    let step = lines
-        .iter()
-        .flat_map(|l| l.points.windows(2).map(|w| w[1].0 - w[0].0))
-        .filter(|d| *d > 0)
-        .min()
-        .unwrap_or(0);
+    let step = bucket_step(lines);
     let data = serde_json::json!({
         "tz": meta.tz,
         "title": meta.title,
@@ -186,6 +197,13 @@ mod tests {
         let out = html(&lines, &meta).unwrap();
         assert!(!out.contains("a</script>"));
         assert!(out.contains("<title>q&lt;1</title>"));
+    }
+
+    #[test]
+    fn bucket_step_ignores_an_off_schedule_scrape() {
+        let m = 60_000;
+        let points = [0, 2, 4, 5, 7, 9].iter().map(|&t| (t * m, 1.0)).collect();
+        assert_eq!(bucket_step(&[Line { label: String::new(), points }]), 2 * m);
     }
 
     #[test]

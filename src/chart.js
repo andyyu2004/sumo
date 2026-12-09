@@ -294,7 +294,8 @@
       // `from` is the value to rise or fall from, joining onto the run before.
       const draw = (run, cls, from) => {
         if (STEP) {
-          const pts = run.flatMap((p) => [xy(p[0], p[1]), xy(p[0] + STEP, p[1])]);
+          // A bucket ends at the next one if that comes early (an off-schedule scrape).
+          const pts = run.flatMap((p, j) => [xy(p[0], p[1]), xy(j + 1 < run.length ? Math.min(p[0] + STEP, run[j + 1][0]) : p[0] + STEP, p[1])]);
           if (from != null) pts.unshift(xy(run[0][0], from));
           el("polyline", { class: cls, points: pts.join(" ") }, g);
         } else if (run.length === 1) el("circle", { cx: X(run[0][0]), cy: Y(run[0][1]), r: 2 }, g);
