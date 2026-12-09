@@ -52,9 +52,9 @@ Commands:
 | ------------------- | ------------------------------------------------------------------ |
 | `-f, --from <T>`    | Start of range: relative (`-15m`, `-2h`, `-1d`), epoch-ms, or ISO. Default `-15m`. |
 | `-t, --to <T>`      | End of range: same formats plus `now`. Default `now`.              |
-| `--tz <TZ>`         | IANA time zone for the range. Default `UTC`.                       |
+| `--tz <TZ>`         | IANA time zone for the range and chart times. Default `UTC`.       |
 | `-l, --limit <N>`   | Max rows to fetch. Default `100`.                                  |
-| `-o, --output <F>`  | `json` (default, pretty array), `jsonl`, `raw`, or `csv`.          |
+| `-o, --output <F>`  | `json` (default), `jsonl`, `logfmt`, `raw`, `csv`; metrics also `html`, `svg`. |
 | `--endpoint <URL>`  | API host. Default `https://api.de.sumologic.com`.                  |
 | `-v, --verbose`     | Print progress to stderr.                                          |
 
@@ -81,7 +81,9 @@ passes a native Sumo metrics query straight through.
 | `--raw`             | Send the query verbatim as native Sumo metrics syntax (skip PromQL). |
 | `-q, --quantization <D>` | Bucket size (`15s`/`1m`/`5m`). Required lever for `--raw`; overrides the inferred window for PromQL. |
 | `--explain`         | Print the translated Sumo rows (with quantization) without running them. |
-| `--top <N>`         | Keep only the N series with the highest peak value (charts have many series). |
+| `--top <N>`         | Keep only the N highest-ranked series (charts have many series). |
+| `--rank <R>`        | What `--top` ranks by: `peak` (default), `avg`, `latest`, or `change` (max − min). Charts list series in this order. |
+| `--units <U>`       | Chart (`html`/`svg`) value suffixes: `binary` (default, `Gi`) or `decimal` (`G`, as the Sumo UI). |
 | `--rollup <R>`      | Rollup used when quantizing: `avg` (default), `sum`, `min`, `max`, `count`. |
 
 **`--raw`** bypasses the transpiler for queries it rejects (general regex,
@@ -152,7 +154,34 @@ agree. A rangeless selector (e.g. `up`) defaults to `1m`. It's still an
 approximation — PromQL's sliding window isn't Sumo's fixed buckets — so always
 sanity-check with `--explain`.
 
-### Charting (`-o csv`)
+### Charting
+
+`-o html` writes a self-contained page with an interactive line chart, one line
+per series, times in `--tz`:
+
+```sh
+sumo metrics 'sum by (pod)(container_memory_working_set_bytes{namespace="x"})' \
+  -f -6h --rank change -o html > mem.html && open mem.html
+```
+
+- The page shows the PromQL and the Sumo rows it became (as `--explain` prints
+  them), the chart, and a Latest/Min/Max table. Hover the plot to see the
+  nearest line's label, time and value; click a table row to hide or show its
+  line (the y axis rescales).
+- Without `--top` it keeps the top 20 by `--rank`; with more, the table lists
+  the first 20 until you click "Show all".
+- `--units binary` (default) labels values `Ki`/`Mi`/`Gi`; `--units decimal`
+  uses `k`/`M`/`G`, as the Sumo UI does.
+- Missing buckets break the line. A bucket that hadn't ended when the query
+  ran is still filling in (a sum over pods reads low), so its segment is
+  dashed and it's left out of Latest/Min/Max and `--rank`.
+- `-o svg` is the same chart as a bare SVG with the script embedded, like a
+  flamegraph: interactive when opened in a browser, a "open in a browser" note
+  where scripts don't run.
+- The chart is drawn by the browser; an unknown `--tz` falls back to UTC with
+  a note in the header.
+
+#### Via CSV
 
 `-o csv` emits a **wide** time-series table — a `timestamp` column plus one
 column per series — which pipes straight into a plotter. It doesn't render
@@ -176,8 +205,10 @@ sumo metrics --top 8 \
   spreadsheets, pandas, etc.
 
 **Use `--top N`** — metrics queries routinely produce hundreds of series (one
-per pod, and pods churn), which is unreadable. `--top` keeps the N with the
-highest peak value and prints a note to stderr about how many were hidden.
+per pod, and pods churn), which is unreadable. `--top` keeps the N ranked
+highest by `--rank` and prints a note to stderr about how many were hidden.
+`--rank change` is the one for trends: it keeps the series that moved most over
+the range, rather than the biggest (a large flat series always wins on `peak`).
 
 `sumo logs -o csv` instead emits a flat table (union of fields as columns).
 
