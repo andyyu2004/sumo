@@ -2,7 +2,7 @@
   const NS = "http://www.w3.org/2000/svg";
   const svg = document.getElementById("sumo-chart");
   const hidden = new Set();
-  const PAD = 20, ROW = 22;
+  const PAD = 20, ROW = 22, MR = 8;
 
   const el = (tag, attrs, parent) => {
     const e = document.createElementNS(NS, tag);
@@ -45,6 +45,8 @@
   const fullTime = (t) => { const p = parts(t); return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute} ${p.timeZoneName}`; };
   const secFmt = new Intl.DateTimeFormat("en-US", { timeZone: TZ, hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
   const clockSec = (t) => secFmt.format(new Date(t));
+  // An event's time: to the second, with the day when the chart spans days.
+  const evTime = (t) => (T1 - T0 > 86400000 || dayFmt.format(new Date(T0)) !== dayFmt.format(new Date(T1)) ? `${dayFmt.format(new Date(t))}  ${clockSec(t)}` : clockSec(t));
   // Offset of the zone from UTC at time t, in ms.
   const offset = (t) => {
     const p = parts(t);
@@ -69,15 +71,15 @@
 
   // --- ticks --------------------------------------------------------------
 
-  // Same rule as nice_step in chart.rs: 1/2/5 decimal steps, or with binary
-  // units at 1024 and up, round binary steps (20Gi, 500Mi).
+  // 1/2/5 decimal steps, or with binary units at 1024 and up, power-of-two
+  // steps (256Mi, 512Mi, 1Gi) so ticks land on round binary values.
   function niceStep(range, target) {
     const raw = range / Math.max(1, target);
     if (!(raw > 0) || !isFinite(raw)) return 1;
     let base, mults;
     if (D.units !== "decimal" && raw >= 1024) {
       base = Math.pow(1024, Math.floor(Math.log2(raw) / 10));
-      mults = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1024];
+      mults = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024];
     } else {
       base = Math.pow(10, Math.floor(Math.log10(raw)));
       mults = [1, 2, 5, 10];
@@ -118,6 +120,8 @@
   // Vertical lines outside the data are listed in the header instead.
   const vlines = D.vlines.filter((v) => v.t >= T0 && v.t <= T1).sort((a, b) => a.t - b.t);
   const vOutside = D.vlines.filter((v) => v.t < T0 || v.t > T1);
+  // A little room past the last point so an event at the end isn't on the edge.
+  const XT1 = vlines.length ? T1 + (T1 - T0) * 0.03 : T1;
   const vName = (v) => v.label || clockSec(v.t);
   const outsideNote = vOutside.length
     ? `outside range: ${vOutside.map((v) => `${vName(v)} (${fullTime(v.t)})`).join(", ")}`
@@ -199,9 +203,14 @@
     const collapsible = n > D.legendRows;
     const shown = expanded || !collapsible ? n : D.legendRows;
 
-    const top = PAD + 30 + 16 * D.sumo.length;
+    // Event markers sit in one row in a strip above the plot.
+    const strip = vlines.length ? 2 * MR + 14 : 0;
+    const stripTop = PAD + 30 + 16 * D.sumo.length;
+    const top = stripTop + strip;
     const bottom = top + plotH;
-    const tableTop = bottom + 52;
+    // Events are listed under the axis, keyed to the markers.
+    const evTop = bottom + 48;
+    const tableTop = evTop + (vlines.length ? ROW * (vlines.length + 1) + 14 : 4);
     const H = tableTop + ROW * (shown + 1) + (collapsible ? ROW : 0) + PAD;
     svg.setAttribute("width", winW);
     svg.setAttribute("height", H);
@@ -226,6 +235,10 @@
     for (const p of vpts) { if (p[1] < lo) lo = p[1]; if (p[1] > hi) hi = p[1]; }
     // Keep reference lines in view: a limit well above usage is the point.
     for (const h of D.hlines) { if (h.v < lo) lo = h.v; if (h.v > hi) hi = h.v; }
+    // With a limit drawn, a zero baseline shows headroom at its true size.
+    if (D.hlines.length && lo > 0) lo = 0;
+    // Room above a limit at the top, so it and the event labels don't share the edge.
+    if (D.hlines.some((h) => h.v >= hi)) hi += (hi - lo) * 0.1;
     const [ylo, yhi, ystep] = niceRange(lo, hi, Math.max(3, Math.floor(plotH / 70)));
     const yticks = [];
     for (let v = ylo; v <= yhi + ystep * 1e-9; v += ystep) yticks.push(v);
@@ -234,7 +247,7 @@
     const rightEdge = W - PAD;
     const plotW = rightEdge - left;
 
-    const X = (t) => left + ((t - T0) / Math.max(1, T1 - T0)) * plotW;
+    const X = (t) => left + ((t - T0) / Math.max(1, XT1 - T0)) * plotW;
     const Y = (v) => top + ((yhi - v) / (yhi - ylo)) * plotH;
 
     for (const v of yticks) {
@@ -242,7 +255,7 @@
       text(fmtValue(v), { class: "t", x: left - 10, y: Y(v) + 4, "text-anchor": "end" }, root);
     }
     let prevDay = null;
-    for (const t of timeTicks(T0, T1, Math.max(2, Math.floor(plotW / 75)))) {
+    for (const t of timeTicks(T0, XT1, Math.max(2, Math.floor(plotW / 75)))) {
       el("line", { class: "grid", x1: X(t), x2: X(t), y1: top, y2: bottom }, root);
       const day = dayFmt.format(new Date(t));
       const label = day !== prevDay && T1 - T0 > 86400000 ? `${day} ${clock(t)}` : clock(t);
@@ -284,24 +297,70 @@
       g.insertBefore(el("rect", { x: b.x - 4, y: b.y - 1, width: b.width + 8, height: b.height + 2, rx: 3 }, g), t);
       return b;
     };
+    const placed = [];
+    const badge = (k, cx, cy, parent) => {
+      el("rect", { class: "mk", x: cx - MR, y: cy - MR, width: 2 * MR, height: 2 * MR, rx: 4 }, parent);
+      text(String(k + 1), { class: "mkn", x: cx, y: cy + 3.5, "text-anchor": "middle" }, parent);
+    };
+    const evPlot = [], evRows = [];
+    if (vlines.length) {
+      text(`Time (${parts(T0).timeZoneName})`, { class: "t", x: rightEdge, y: evTop, "text-anchor": "end" }, root);
+      text("Event", { class: "t", x: PAD + 2 * MR + 10, y: evTop }, root);
+    }
+    // Markers that would touch are spread side by side, centred on their
+    // events and kept inside the plot, with a short leader down to each line.
+    const GAP = 2 * MR + 4;
+    let clusters = vlines.map((v) => ({ xs: [X(v.t)] }));
+    const start = (c) => {
+      const w = (c.xs.length - 1) * GAP;
+      const mid = c.xs.reduce((a, b) => a + b, 0) / c.xs.length;
+      return Math.min(Math.max(mid - w / 2, left + MR), rightEdge - MR - w);
+    };
+    for (let merged = true; merged; ) {
+      merged = false;
+      for (let i = 0; i + 1 < clusters.length; i++) {
+        if (start(clusters[i]) + clusters[i].xs.length * GAP > start(clusters[i + 1])) {
+          clusters.splice(i, 2, { xs: clusters[i].xs.concat(clusters[i + 1].xs) });
+          merged = true;
+          break;
+        }
+      }
+    }
+    const mx = clusters.flatMap((c) => c.xs.map((_, j) => start(c) + j * GAP));
+    const cy = stripTop + MR + 2;
+    vlines.forEach((v, k) => {
+      const x = X(v.t);
+      const g = el("g", { class: "evl" }, ann);
+      el("polyline", { class: "vline", points: `${mx[k]},${cy + MR} ${x},${top - 2} ${x},${bottom}` }, g);
+      badge(k, mx[k], cy, g);
+      evPlot.push(g);
+
+      const ly = evTop + ROW * (k + 1);
+      const row = el("g", { class: "evrow" }, root);
+      el("rect", { class: "rowbg", x: PAD - 6, y: ly - 15, width: W - 2 * PAD + 12, height: ROW, rx: 4 }, row);
+      badge(k, PAD + MR, ly - 4, row);
+      text(truncate(v.label || "", "lgt", W - 2 * PAD - 2 * MR - 120), { class: "lgt", x: PAD + 2 * MR + 10, y: ly }, row);
+      text(evTime(v.t), { class: "num", x: rightEdge, y: ly, "text-anchor": "end" }, row);
+      row.addEventListener("mouseenter", () => focusEvent(k));
+      row.addEventListener("mouseleave", () => focusEvent(null));
+      evRows.push(row);
+    });
+    // Limit labels take the first spot clear of other labels: right or left
+    // end above the line, then below it.
+    const hits = (a, b) => a.x - 4 < b.x + b.width + 4 && b.x - 4 < a.x + a.width + 4 && a.y < b.y + b.height && b.y < a.y + a.height;
     for (const h of D.hlines) {
       const y = Y(h.v);
       el("line", { class: "hline", x1: left, x2: rightEdge, y1: y, y2: y }, ann);
-      tag(h.label ? `${h.label} ${fmtValue(h.v)}` : fmtValue(h.v), rightEdge - 6, y - 5, "end", "htag");
-    }
-    // Event labels sit along the top, dropping a row when they'd overlap.
-    const rowsEnd = [];
-    for (const v of vlines) {
-      const x = X(v.t);
-      el("line", { class: "vline", x1: x, x2: x, y1: top, y2: bottom }, ann);
-      const label = `${vName(v)}${v.label ? " " + clockSec(v.t) : ""}`;
-      const w = measure(label, "t") + 8;
-      const flip = x + 6 + w > rightEdge;
-      const x0 = flip ? x - 6 - w : x + 2;
-      let r = rowsEnd.findIndex((end) => x0 > end + 4);
-      if (r < 0) { r = rowsEnd.length; rowsEnd.push(0); }
-      rowsEnd[r] = x0 + w;
-      tag(label, flip ? x - 6 : x + 6, top + 13 + r * 17, flip ? "end" : "start", "vtag");
+      const label = h.label ? `${h.label} ${fmtValue(h.v)}` : fmtValue(h.v);
+      const spots = [[rightEdge - 6, y - 5, "end"], [left + 6, y - 5, "start"], [rightEdge - 6, y + 14, "end"], [left + 6, y + 14, "start"]];
+      let b = null;
+      for (const [sx, sy, anchor] of spots) {
+        b = tag(label, sx, sy, anchor, "htag");
+        if (!placed.some((p) => hits(b, p))) break;
+        ann.lastChild.remove();
+        b = null;
+      }
+      placed.push(b || tag(label, ...spots[0], "htag"));
     }
 
     // Legend table: swatch, label, then Latest/Min/Max columns.
@@ -340,7 +399,7 @@
     const tipRect = el("rect", { rx: 6 }, tip);
     const tipText = el("text", {}, tip);
 
-    L = { W, left, top, plotW, plotH, bottom, rightEdge, X, Y, groups, legend, xh, dot, tip, tipRect, tipText };
+    L = { W, left, top, stripTop, plotW, plotH, bottom, rightEdge, X, Y, groups, legend, xh, dot, tip, tipRect, tipText, evPlot, evRows, mx };
   }
 
   // --- interaction --------------------------------------------------------
@@ -350,6 +409,12 @@
       g.classList.toggle("dim", i != null && i !== j);
       g.classList.toggle("hot", i === j);
     });
+  }
+
+  // Highlight event k on the plot and in the list together.
+  function focusEvent(k) {
+    L.evPlot.forEach((g, j) => g.classList.toggle("hot", j === k));
+    L.evRows.forEach((g, j) => g.classList.toggle("hot", j === k));
   }
 
   function hideHover() {
@@ -364,7 +429,7 @@
     if (t > D.cutoff) lines.push(["incomplete: bucket was still filling in", ""]);
     // Events within a few pixels of the cursor's time.
     for (const ev of vlines) {
-      if (Math.abs(L.X(ev.t) - px) <= 6) lines.push([`${vName(ev)} · ${fullTime(ev.t).replace(/(\d\d:\d\d) /, `${clockSec(ev.t)} `)}`, "ev"]);
+      if (Math.abs(L.X(ev.t) - px) <= 6) lines.push([`${vlines.indexOf(ev) + 1}. ${vName(ev)} · ${fullTime(ev.t).replace(/(\d\d:\d\d) /, `${clockSec(ev.t)} `)}`, "ev"]);
     }
     lines.forEach(([line, cls], k) => {
       const span = el("tspan", { x: 10, dy: k === 0 ? "1.35em" : "1.45em", class: cls }, L.tipText);
@@ -383,10 +448,18 @@
   }
 
   svg.addEventListener("mousemove", (e) => {
-    if (!L || e.target.closest("g.lg")) return;
+    if (!L || e.target.closest("g.lg, g.evrow")) return;
     const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(root.getScreenCTM().inverse());
+    // Over a marker or close to an event line: light up its row in the list.
+    let ek = -1, ed = 7;
+    if (p.y >= L.stripTop && p.y <= L.bottom) vlines.forEach((v, k) => {
+      // Above the plot, aim at the marker; on the plot, at the line.
+      const d = Math.abs((p.y < L.top ? L.mx[k] : L.X(v.t)) - p.x);
+      if (d < ed) { ed = d; ek = k; }
+    });
+    focusEvent(ek < 0 ? null : ek);
     if (p.x < L.left || p.x > L.left + L.plotW || p.y < L.top || p.y > L.bottom) return hideHover();
-    const t = T0 + ((p.x - L.left) / L.plotW) * (T1 - T0);
+    const t = T0 + ((p.x - L.left) / L.plotW) * (XT1 - T0);
     let best = null;
     D.series.forEach((s, i) => {
       if (hidden.has(i)) return;
@@ -410,7 +483,7 @@
     L.dot.setAttribute("visibility", "visible");
     showTip(best.i, best.pt, best.pv, px, py);
   });
-  svg.addEventListener("mouseleave", () => L && hideHover());
+  svg.addEventListener("mouseleave", () => { if (L) { hideHover(); focusEvent(null); } });
 
   let pending = false, lastW = 0;
   window.addEventListener("resize", () => {

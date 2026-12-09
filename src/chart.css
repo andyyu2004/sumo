@@ -35,10 +35,17 @@ g.s.hot polyline { stroke-width: 2; }
 /* Reference lines (--hline, --vline) */
 .ann { pointer-events: none; }
 .hline { stroke: #ff6b6b; stroke-width: 1.25; stroke-dasharray: 6 4; }
-.vline { stroke: #d6dbe4; stroke-width: 1; stroke-dasharray: 2 3; opacity: 0.8; }
-.htag rect, .vtag rect { fill: #0f1117; fill-opacity: 0.85; }
+.vline { fill: none; stroke: #e0af68; stroke-width: 1; stroke-dasharray: 2 3; opacity: 0.55; }
+.htag rect { fill: #0f1117; fill-opacity: 0.85; }
 .htag text { fill: #ff8787; }
-.vtag text { fill: #e6e9ef; }
+/* Event markers, on the plot and in the list; .hot is the hovered event */
+.mk { fill: transparent; }
+.mkn { fill: #e0af68; font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.evl.hot .vline { opacity: 1; stroke-dasharray: none; stroke-width: 1.5; }
+.evl.hot .mk, .evrow.hot .mk { fill: #e0af68; }
+.evl.hot .mkn, .evrow.hot .mkn { fill: #0f1117; }
+.evrow .rowbg { fill: transparent; }
+.evrow.hot .rowbg { fill: #171b23; }
 
 /* Hover tooltip */
 .tip rect { fill: #1a1e26; stroke-width: 1; }

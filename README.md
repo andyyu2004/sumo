@@ -179,8 +179,12 @@ sumo chart 'sum by (pod)(container_memory_working_set_bytes{namespace="x"})' \
 - Without `--top` it keeps the top 20 by `--rank`; with more, the table lists
   the first 20 until you click "Show all".
 - The y axis always takes in `--hline` values, so a limit stays visible above
-  usage. A `--vline` outside the data's time range is listed in the header
-  instead of drawn.
+  usage; with a limit drawn it starts at zero, so headroom is to scale.
+  Binary units tick on power-of-two steps (512Mi, 1Gi).
+- Each `--vline` gets a number above the plot (spread apart when events are
+  close) and a row in an event list under the axis. Hovering a number, its
+  line or its row highlights the event in both places. A `--vline` outside the
+  data's time range is listed in the header instead of drawn.
 - Missing buckets break the line. A bucket that hadn't ended when the query
   ran is still filling in (a sum over pods reads low), so its segment is
   dashed and it's left out of Latest/Min/Max and `--rank`.
