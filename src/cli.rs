@@ -149,7 +149,9 @@ pub struct ChartArgs {
 #[derive(Args, Debug)]
 pub struct MetricsQuery {
     /// Native Sumo metrics queries, one row each (A, B, …); every row is
-    /// returned, and a row may reference earlier ones (`#A / #B`). With
+    /// returned, and a row may reference earlier ones (`#A / #B`). Prefix a
+    /// query with `NAME: ` to name its series, e.g. `rss: metric=…`; unnamed
+    /// rows are named after their `metric=` selector. With
     /// --promql, a single PromQL query transpiled to Sumo metrics syntax
     /// instead. If omitted, one query is read from stdin.
     pub query: Vec<String>,

@@ -28,6 +28,9 @@ struct MetricsRequest {
 #[serde(rename_all = "camelCase")]
 struct MetricsRow {
     row_id: String,
+    /// The `NAME: ` prefix, if the query had one; not sent.
+    #[serde(skip)]
+    name: Option<String>,
     query: String,
     /// Bucket size in milliseconds.
     quantization: u64,
@@ -95,6 +98,8 @@ struct Response {
     /// The row to report: the join formula, or the sole leaf. Earlier rows are
     /// just translation scaffolding.
     result_row: Option<String>,
+    /// Series names by row id.
+    names: Names,
     /// Buckets are stamped with their start. One that hadn't ended when the
     /// response came back is still filling in (a sum over pods comes out low),
     /// so it's unconfirmed: points after `cutoff` don't count for ranking and
@@ -116,6 +121,7 @@ fn execute(session: &Session, q: &MetricsQuery, src: &[String], from: &str, to: 
             row.query
         ));
     }
+    let names = row_names(&queries);
     let result_row = if q.promql || queries.len() == 1 {
         queries.last().map(|r| r.row_id.clone())
     } else {
@@ -128,14 +134,65 @@ fn execute(session: &Session, q: &MetricsQuery, src: &[String], from: &str, to: 
     };
     let value = session.metrics_query(&body)?;
     let cutoff = crate::time::now_ms() as i64 - bucket as i64;
-    Ok(Response { value, result_row, cutoff })
+    Ok(Response { value, result_row, names, cutoff })
+}
+
+/// Series names by row id.
+type Names = BTreeMap<String, String>;
+
+/// Each row's name: its `NAME: ` prefix, else (when there are several rows)
+/// the metric its `metric=` selector picks, unless another row has that name.
+fn row_names(rows: &[MetricsRow]) -> Names {
+    let mut names: Names = rows
+        .iter()
+        .filter_map(|r| Some((r.row_id.clone(), r.name.clone()?)))
+        .collect();
+    if rows.len() < 2 {
+        return names;
+    }
+    let defaults: Vec<(&str, &str)> = rows
+        .iter()
+        .filter(|r| r.name.is_none())
+        .filter_map(|r| Some((r.row_id.as_str(), metric_selector(&r.query)?)))
+        .collect();
+    for &(id, metric) in &defaults {
+        let shared = defaults.iter().filter(|(_, m)| *m == metric).count() > 1
+            || names.values().any(|n| n == metric);
+        if !shared {
+            names.insert(id.to_string(), metric.to_string());
+        }
+    }
+    names
+}
+
+/// The value of a query's `metric=` selector, if it has one.
+fn metric_selector(query: &str) -> Option<&str> {
+    query
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix("metric="))
+        .map(|m| m.trim_matches(|c| c == '"' || c == '\''))
+        .filter(|m| !m.is_empty())
+}
+
+/// Split a leading `NAME: ` off a query. A name is one word of letters,
+/// digits, `_`, `-` or `.`, and the colon must be followed by whitespace, so a
+/// Sumo selector is never mistaken for one.
+fn split_name(query: &str) -> (Option<&str>, &str) {
+    let query = query.trim();
+    if let Some((name, rest)) = query.split_once(':') {
+        let is_name = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || "_-.".contains(c));
+        if is_name && rest.starts_with(char::is_whitespace) {
+            return (Some(name), rest.trim());
+        }
+    }
+    (None, query)
 }
 
 /// `sumo metrics`: run the query and print its rows.
 pub fn run(session: &Session, args: &MetricsArgs, from: &str, to: &str) -> Result<()> {
     let q = &args.q;
     let src = read_query(&q.query)?;
-    let Response { value, result_row, cutoff } = execute(session, q, &src, from, to)?;
+    let Response { value, result_row, names, cutoff } = execute(session, q, &src, from, to)?;
     let result_row = result_row.as_deref();
     match args.out.output {
         // `raw` dumps the whole response verbatim (errors and all) — the escape
@@ -146,7 +203,7 @@ pub fn run(session: &Session, args: &MetricsArgs, from: &str, to: &str) -> Resul
         // Wide CSV: group points into series (timestamp column + one per series).
         OutputFormat::Csv => {
             check_query_errors(&value)?;
-            let series = collect_series(&value, result_row, q.top, q.rank, cutoff, session);
+            let series = collect_series(&value, result_row, &names, q.top, q.rank, cutoff, session);
             write_wide_csv(&series)?;
         }
         // json/jsonl emit flat rows; --top filters to the top series first.
@@ -154,7 +211,7 @@ pub fn run(session: &Session, args: &MetricsArgs, from: &str, to: &str) -> Resul
             check_query_errors(&value)?;
             let rows = match q.top {
                 Some(top) => series_to_rows(
-                    &collect_series(&value, result_row, Some(top), q.rank, cutoff, session),
+                    &collect_series(&value, result_row, &names, Some(top), q.rank, cutoff, session),
                     args.out.limit,
                 ),
                 None => flatten(&value, args.out.limit, result_row),
@@ -172,8 +229,8 @@ pub fn run(session: &Session, args: &MetricsArgs, from: &str, to: &str) -> Resul
 pub fn chart(session: &Session, args: &ChartArgs, from: &str, to: &str) -> Result<()> {
     let q = &args.q;
     let src = read_query(&q.query)?;
-    let Response { value, result_row, cutoff } = execute(session, q, &src, from, to)?;
-    let (lines, note) = chart_lines(&value, result_row.as_deref(), q, cutoff, crate::chart::DEFAULT_TOP)?;
+    let Response { value, result_row, names, cutoff } = execute(session, q, &src, from, to)?;
+    let (lines, note) = chart_lines(&value, result_row.as_deref(), &names, q, cutoff, crate::chart::DEFAULT_TOP)?;
     let meta = crate::chart::Meta {
         tz: &args.common.tz,
         title: &src
@@ -198,6 +255,7 @@ pub fn chart(session: &Session, args: &ChartArgs, from: &str, to: &str) -> Resul
 fn chart_lines(
     value: &Value,
     result_row: Option<&str>,
+    names: &Names,
     q: &MetricsQuery,
     cutoff: i64,
     default_top: usize,
@@ -205,7 +263,7 @@ fn chart_lines(
     use crate::chart::Line;
 
     check_query_errors(value)?;
-    let mut series = group_series(value, result_row);
+    let mut series = group_series(value, result_row, names);
     let total = series.len();
     let k = q.top.unwrap_or(default_top);
     let rank = q.rank.as_str();
@@ -286,12 +344,13 @@ fn check_query_errors(value: &Value) -> Result<()> {
 fn collect_series(
     value: &Value,
     result_row: Option<&str>,
+    names: &Names,
     top: Option<usize>,
     rank: Rank,
     cutoff: i64,
     session: &Session,
 ) -> Vec<Series> {
-    let mut series = group_series(value, result_row);
+    let mut series = group_series(value, result_row, names);
     if let Some(top) = top {
         let total = series.len();
         let hidden = apply_top(&mut series, top, rank, cutoff);
@@ -348,13 +407,16 @@ impl Series {
 /// between series (so a per-pod query labels each line by just its pod, not the
 /// constant metric name). Labels are comma-free: the CSV delimiter is a comma
 /// and downstream tools like `uplot` split on it without honoring quoting.
+/// A row's name always leads, even when every series shares it.
 fn series_labels(series: &[Series]) -> Vec<String> {
     let mut keys: std::collections::BTreeSet<&String> = std::collections::BTreeSet::new();
     for s in series {
         keys.extend(s.dims.keys());
     }
+    let named = keys.iter().any(|k| k.as_str() == NAME_KEY);
     let distinguishing: Vec<&String> = keys
         .into_iter()
+        .filter(|k| k.as_str() != NAME_KEY)
         .filter(|k| {
             let mut vals = series.iter().map(|s| s.dims.get(*k));
             let first = vals.next().unwrap_or(None);
@@ -365,19 +427,27 @@ fn series_labels(series: &[Series]) -> Vec<String> {
     series
         .iter()
         .map(|s| {
-            if distinguishing.is_empty() {
+            let name = s.dims.get(NAME_KEY).filter(|_| named);
+            if let Some(name) = name.filter(|_| distinguishing.is_empty()) {
+                name.clone()
+            } else if distinguishing.is_empty() {
                 // A single series (or all identical): fall back to the metric name.
                 s.dims
                     .get("metric")
                     .cloned()
                     .unwrap_or_else(|| "value".to_string())
             } else {
-                distinguishing
+                let row = distinguishing
                     .iter()
-                    .map(|k| {
+                    .find(|k| k.as_str() == "rowId")
+                    .and_then(|k| s.dims.get(*k).cloned());
+                name.cloned()
+                    .into_iter()
+                    .chain(row)
+                    .chain(distinguishing.iter().filter(|k| k.as_str() != "rowId").map(|k| {
                         let v = s.dims.get(*k).map(String::as_str).unwrap_or("");
-                        if k.as_str() == "rowId" { v.to_string() } else { format!("{k}={v}") }
-                    })
+                        format!("{k}={v}")
+                    }))
                     .collect::<Vec<_>>()
                     .join(";")
             }
@@ -385,8 +455,12 @@ fn series_labels(series: &[Series]) -> Vec<String> {
         .collect()
 }
 
+/// The dimension a row's name is stored under; Sumo dimensions don't start
+/// with `_`.
+const NAME_KEY: &str = "_name";
+
 /// Group flattened points into series keyed by their dimensions, sorted by time.
-fn group_series(value: &Value, result_row: Option<&str>) -> Vec<Series> {
+fn group_series(value: &Value, result_row: Option<&str>, names: &Names) -> Vec<Series> {
     let rows = flatten(value, usize::MAX, result_row);
     let mut by_key: BTreeMap<ResultRow, Vec<(i64, String)>> = BTreeMap::new();
     for mut row in rows {
@@ -396,7 +470,12 @@ fn group_series(value: &Value, result_row: Option<&str>) -> Vec<Series> {
             .and_then(|t| t.parse().ok())
             .unwrap_or(0);
         // The remaining fields identify the series; rowId only matters when
-        // several rows are shown.
+        // several rows are shown, and a name stands in for it.
+        let id = row.get("rowId").cloned().or_else(|| result_row.map(str::to_string));
+        if let Some(name) = id.and_then(|id| names.get(&id)) {
+            row.remove("rowId");
+            row.insert(NAME_KEY.to_string(), name.clone());
+        }
         if result_row.is_some() {
             row.remove("rowId");
         }
@@ -490,7 +569,8 @@ pub fn explain(q: &MetricsQuery) -> Result<()> {
     Ok(())
 }
 
-/// The Sumo rows for a query as `--explain` prints them (`A = ...`).
+/// The Sumo rows for a query as `--explain` prints them (`A = ...`, or
+/// `A (rss) = ...` for a named row).
 fn sumo_rows(args: &MetricsQuery, src: &[String]) -> Result<Vec<String>> {
     // Native queries aren't transpiled, so just echo what will be sent.
     if !args.promql {
@@ -498,8 +578,9 @@ fn sumo_rows(args: &MetricsQuery, src: &[String]) -> Result<Vec<String>> {
             .into_iter()
             .map(|row| {
                 format!(
-                    "{} = {}    [quantize {}]",
+                    "{}{} = {}    [quantize {}]",
                     row.row_id,
+                    row.name.as_deref().map(|n| format!(" ({n})")).unwrap_or_default(),
                     row.query,
                     promql::fmt_duration(Duration::from_millis(row.quantization))
                 )
@@ -556,12 +637,13 @@ fn assemble(args: &MetricsQuery, src: &[String]) -> Result<Vec<MetricsRow>> {
             .iter()
             .enumerate()
             .map(|(i, query)| {
-                let query = query.trim();
+                let (name, query) = split_name(query);
                 if query.is_empty() {
                     bail!("empty query");
                 }
                 Ok(MetricsRow {
                     row_id: row_id(i)?,
+                    name: name.map(str::to_string),
                     query: query.to_string(),
                     quantization: explicit.unwrap_or(DEFAULT_QUANTIZATION_MS),
                     rollup,
@@ -579,6 +661,7 @@ fn assemble(args: &MetricsQuery, src: &[String]) -> Result<Vec<MetricsRow>> {
             .unwrap_or(DEFAULT_QUANTIZATION_MS);
         rows.push(MetricsRow {
             row_id: row_id(rows.len())?,
+            name: None,
             query: leaf.query.to_string(),
             quantization,
             rollup,
@@ -590,6 +673,7 @@ fn assemble(args: &MetricsQuery, src: &[String]) -> Result<Vec<MetricsRow>> {
     if t.formula.as_bare_row().is_none() {
         rows.push(MetricsRow {
             row_id: row_id(rows.len())?,
+            name: None,
             query: t.formula.render_join(&t.along),
             quantization: explicit.unwrap_or_else(|| uniform_quantization(&rows)),
             rollup,
@@ -797,6 +881,50 @@ mod tests {
         assert_eq!(top_names(Rank::Avg, 1), ["flat-big"]);
         assert_eq!(top_names(Rank::Latest, 2), ["flat-big", "growing"]);
         assert_eq!(top_names(Rank::Change, 2), ["spike", "growing"]);
+    }
+
+    #[test]
+    fn labels_name_rows_and_keep_other_dimensions() {
+        let value = serde_json::json!({ "queryResult": [
+            { "rowId": "A", "timeSeriesList": { "timeSeries": [
+                { "metricDefinition": { "dimensions": { "metric": "rss", "pod": "p1" } },
+                  "points": { "timestamps": [0], "values": [1.0] } },
+                { "metricDefinition": { "dimensions": { "metric": "rss", "pod": "p2" } },
+                  "points": { "timestamps": [0], "values": [2.0] } } ] } },
+            { "rowId": "B", "timeSeriesList": { "timeSeries": [
+                { "metricDefinition": { "dimensions": { "metric": "heap", "pod": "p1" } },
+                  "points": { "timestamps": [0], "values": [3.0] } } ] } } ] });
+        let mut names = Names::new();
+        names.insert("A".to_string(), "rss".to_string());
+        let mut labels = series_labels(&group_series(&value, None, &names));
+        labels.sort();
+        assert_eq!(labels, ["B;metric=heap;pod=p1", "rss;metric=rss;pod=p1", "rss;metric=rss;pod=p2"]);
+
+        let one = serde_json::json!({ "queryResult": [{ "rowId": "A", "timeSeriesList": { "timeSeries": [
+            { "metricDefinition": { "dimensions": { "metric": "container_memory_rss" } },
+              "points": { "timestamps": [0], "values": [1.0] } } ] } }] });
+        assert_eq!(series_labels(&group_series(&one, Some("A"), &names)), ["rss"]);
+    }
+
+    #[test]
+    fn names_come_from_prefix_else_unique_metric_selector() {
+        assert_eq!(split_name(" rss: metric=x | max"), (Some("rss"), "metric=x | max"));
+        assert_eq!(split_name("metric=x namespace=a:b"), (None, "metric=x namespace=a:b"));
+        assert_eq!(split_name("rss:metric=x"), (None, "rss:metric=x"));
+
+        #[derive(clap::Parser)]
+        struct Cmd {
+            #[command(flatten)]
+            q: MetricsQuery,
+        }
+        let q = |qs: &[&str]| {
+            use clap::Parser;
+            let args = Cmd::parse_from(std::iter::once("x").chain(qs.iter().copied())).q;
+            row_names(&assemble(&args, &args.query).unwrap())
+        };
+        let n = q(&["ws: metric=a | max", "metric=b | max", "metric=c x=1", "metric=c x=2", "#A / #B"]);
+        assert_eq!(n.into_iter().collect::<Vec<_>>(), [("A".into(), "ws".into()), ("B".into(), "b".into())]);
+        assert!(q(&["metric=a"]).is_empty());
     }
 
     #[test]
