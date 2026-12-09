@@ -129,7 +129,7 @@ pub fn run(session: &Session, args: &MetricsArgs, from: &str, to: &str) -> Resul
             write_wide_csv(&series)?;
         }
         // json/jsonl emit flat rows; --top filters to the top series first.
-        OutputFormat::Json | OutputFormat::Jsonl => {
+        OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Logfmt => {
             check_query_errors(&value)?;
             let rows = match args.top {
                 Some(top) => series_to_rows(

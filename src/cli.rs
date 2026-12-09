@@ -113,7 +113,7 @@ pub struct MetricsArgs {
     pub explain: bool,
 
     /// Keep only the N series with the highest peak value (metrics have many
-    /// series; this makes charts readable). Applies to json/jsonl/csv output.
+    /// series; this makes charts readable). Applies to json/jsonl/logfmt/csv output.
     #[arg(long)]
     pub top: Option<usize>,
 
@@ -144,6 +144,8 @@ pub enum OutputFormat {
     Json,
     /// One JSON object per line.
     Jsonl,
+    /// One logfmt line (key=value pairs) per row, with `_raw` last.
+    Logfmt,
     /// The `_raw` field of each message, one per line.
     Raw,
     /// CSV. For metrics, a wide time-series table (timestamp + one column per
