@@ -9,6 +9,7 @@ svg#sumo-chart {
 .num { fill: #c9d1d9; font-variant-numeric: tabular-nums; }
 .title { fill: #d8dee9; font: 13px ui-monospace, Menlo, monospace; }
 .sumo { fill: #7d8590; font: 12px ui-monospace, Menlo, monospace; }
+.sumo.hot { fill: #d8dee9; }
 
 .grid { stroke: #232833; }
 .axis { stroke: #3a4150; }

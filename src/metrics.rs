@@ -277,6 +277,7 @@ pub fn chart(session: &Session, args: &ChartArgs, from: &str, to: &str) -> Resul
             .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
             .collect::<Vec<_>>()
             .join(" ; "),
+        title_in_header: q.promql || src.len() == 1,
         sumo: if q.promql || src.len() > 1 { sumo_rows(q, &src)? } else { Vec::new() },
         note,
         units: args.units,
@@ -318,11 +319,18 @@ fn chart_lines(
     }
     let note = (hidden > 0).then(|| format!("top {k} of {total} series by {rank}"));
     let labels = series_labels(&series);
+    let row_of = |s: &Series| {
+        let name = s.dims.get(NAME_KEY)?;
+        let (id, _) = names.iter().find(|(_, n)| *n == name)?;
+        Some((id.as_bytes()[0] - b'A') as usize)
+    };
+    let mark_rows = !q.promql && q.query.len() > 1;
     let lines = labels
         .into_iter()
         .zip(&series)
         .map(|(label, s)| Line {
             label,
+            row: if mark_rows { row_of(s) } else { None },
             points: s
                 .points
                 .iter()

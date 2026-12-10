@@ -222,7 +222,9 @@
 
     // Event markers sit in one row in a strip above the plot.
     const strip = vlines.length ? 2 * MR + 14 : 0;
-    const stripTop = PAD + 30 + 16 * D.sumo.length;
+    // Without a title the Sumo rows start on the title line.
+    const lift = D.title ? 0 : 1;
+    const stripTop = PAD + 30 + 16 * (D.sumo.length - lift);
     const top = stripTop + strip;
     const bottom = top + plotH;
     // Events are listed under the axis, keyed to the markers.
@@ -240,10 +242,17 @@
     const right = [`${fullTime(T0)} → ${clock(T1)}`, D.note, outsideNote, tzNote].filter(Boolean).join("  ·  ");
     const rightW = measure(right, "t");
     text(right, { class: "t", x: W - PAD, y: PAD + 12, "text-anchor": "end" }, root);
-    text(truncate(D.title, "title", W - 3 * PAD - rightW), { class: "title", x: PAD, y: PAD + 12 }, root);
-    D.sumo.forEach((row, k) => {
-      const t = text(truncate(row, "sumo", W - 2 * PAD), { class: "sumo", x: PAD, y: PAD + 30 + 16 * k }, root);
+    if (D.title) text(truncate(D.title, "title", W - 3 * PAD - rightW), { class: "title", x: PAD, y: PAD + 12 }, root);
+    const sumoRows = D.sumo.map((row, k) => {
+      const first = lift && k === 0;
+      const t = text(truncate(row, "sumo", W - (first ? 3 * PAD + rightW : 2 * PAD)), { class: "sumo", x: PAD, y: first ? PAD + 12 : PAD + 30 + 16 * (k - lift) }, root);
       el("title", {}, t).textContent = row;
+      const lines = D.series.map((s, i) => (s.row === k ? i : -1)).filter((i) => i >= 0 && !hidden.has(i));
+      if (lines.length) {
+        t.addEventListener("mouseenter", () => focusLines(lines));
+        t.addEventListener("mouseleave", () => focusLines([]));
+      }
+      return t;
     });
 
     const visible = D.series.map((_, i) => i).filter((i) => !hidden.has(i));
@@ -427,16 +436,23 @@
     const tipRect = el("rect", { rx: 6 }, tip);
     const tipText = el("text", {}, tip);
 
-    L = { W, left, top, stripTop, plotW, plotH, bottom, rightEdge, X, Y, groups, legend, xh, dot, tip, tipRect, tipText, evPlot, evRows, mx };
+    L = { W, left, top, stripTop, plotW, plotH, bottom, rightEdge, X, Y, groups, legend, xh, dot, tip, tipRect, tipText, evPlot, evRows, mx, sumoRows };
   }
 
   // --- interaction --------------------------------------------------------
 
   function focus(i) {
+    focusLines(i == null ? [] : [i]);
+  }
+
+  // Highlight these lines, and the queries they came from.
+  function focusLines(is) {
     L.groups.forEach((g, j) => {
-      g.classList.toggle("dim", i != null && i !== j);
-      g.classList.toggle("hot", i === j);
+      g.classList.toggle("dim", is.length > 0 && !is.includes(j));
+      g.classList.toggle("hot", is.includes(j));
     });
+    const rows = new Set(is.map((i) => D.series[i].row));
+    L.sumoRows.forEach((t, k) => t.classList.toggle("hot", rows.has(k)));
   }
 
   // Highlight event k on the plot and in the list together.

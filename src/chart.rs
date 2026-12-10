@@ -17,6 +17,8 @@ const LEGEND_ROWS: usize = 20;
 pub struct Line {
     pub label: String,
     pub points: Vec<(i64, f64)>,
+    /// Index into `Meta::sumo` of the query this line came from, if shown.
+    pub row: Option<usize>,
 }
 
 /// `--hline VALUE[=LABEL]`: a horizontal reference line, e.g. a limit.
@@ -86,8 +88,10 @@ impl std::str::FromStr for VLine {
 pub struct Meta<'a> {
     /// IANA zone for axis and tooltip times.
     pub tz: &'a str,
-    /// Header text, normally the query.
+    /// Page title, and the header text unless `title_in_header` is off.
     pub title: &'a str,
+    /// Off when the Sumo rows already say everything the title would.
+    pub title_in_header: bool,
     /// The translated Sumo rows (`A = ...`), shown under the title; empty when
     /// the title already is the Sumo query.
     pub sumo: Vec<String>,
@@ -129,7 +133,7 @@ pub fn html(lines: &[Line], meta: &Meta) -> Result<String> {
     let step = bucket_step(lines);
     let data = serde_json::json!({
         "tz": meta.tz,
-        "title": meta.title,
+        "title": if meta.title_in_header { meta.title } else { "" },
         "sumo": meta.sumo,
         "note": meta.note,
         "units": match meta.units { Units::Binary => "binary", Units::Decimal => "decimal" },
@@ -141,6 +145,7 @@ pub fn html(lines: &[Line], meta: &Meta) -> Result<String> {
         "series": lines.iter().map(|l| serde_json::json!({
             "label": l.label,
             "pts": l.points,
+            "row": l.row,
         })).collect::<Vec<_>>(),
     });
     // `</` can only occur inside JSON strings; escape it so a label can't
@@ -183,10 +188,12 @@ mod tests {
         let lines = [Line {
             label: "a</script>b".to_string(),
             points: vec![(0, 1.0), (60_000, 2.0)],
+            row: None,
         }];
         let meta = Meta {
             tz: "UTC",
             title: "q<1",
+            title_in_header: true,
             sumo: vec![],
             note: None,
             units: Units::Binary,
@@ -203,7 +210,7 @@ mod tests {
     fn bucket_step_ignores_an_off_schedule_scrape() {
         let m = 60_000;
         let points = [0, 2, 4, 5, 7, 9].iter().map(|&t| (t * m, 1.0)).collect();
-        assert_eq!(bucket_step(&[Line { label: String::new(), points }]), 2 * m);
+        assert_eq!(bucket_step(&[Line { label: String::new(), points, row: None }]), 2 * m);
     }
 
     #[test]
