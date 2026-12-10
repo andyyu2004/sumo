@@ -90,9 +90,12 @@ A native query is sent as a single row, with the bucket size from `-q`
 (default `1m`). Pass several queries to send several rows (A, B, …) and get
 them all back, e.g. `sumo chart 'metric=container_memory_rss | sum'
 'metric=container_memory_working_set_bytes | sum'`; a row may reference earlier
-ones (`'#A / #B'`). With several rows, each row's series are named after its
-`metric=` selector (or its letter, if it has none or shares it); prefix a query
-with `NAME: ` to name it yourself, e.g. `'rss: metric=container_memory_rss | max'`.
+ones by name (`'#rss / #ws'`). With several rows, each row is named after its
+`metric=` selector, or after the query itself if it has none or shares it;
+prefix a query with `NAME: ` to name it yourself, e.g.
+`'rss: metric=container_memory_rss | max'`. Names show in legends, CSV headers,
+JSON and errors. Sumo only takes row ids A–Z, so they're used on the wire and
+`#name` references are rewritten to them (`#A` still works).
 A row with no data is a warning unless every row is empty.
 Query errors from the API are surfaced with the offending
 token, e.g.:

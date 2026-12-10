@@ -28,9 +28,13 @@ struct MetricsRequest {
 #[serde(rename_all = "camelCase")]
 struct MetricsRow {
     row_id: String,
-    /// The `NAME: ` prefix, if the query had one; not sent.
+    /// What the row is called everywhere we show it, in place of `row_id`
+    /// (Sumo only takes A–Z); not sent.
     #[serde(skip)]
     name: Option<String>,
+    /// The query as typed, `#name` references and all; not sent.
+    #[serde(skip)]
+    shown: String,
     query: String,
     /// Bucket size in milliseconds.
     quantization: u64,
@@ -116,9 +120,9 @@ fn execute(session: &Session, q: &MetricsQuery, src: &[String], from: &str, to: 
     for row in &queries {
         session.log(&format!(
             "row {} (q={}): {}",
-            row.row_id,
+            row.name.as_deref().unwrap_or(&row.row_id),
             promql::fmt_duration(Duration::from_millis(row.quantization)),
-            row.query
+            row.shown
         ));
     }
     let names = row_names(&queries);
@@ -140,29 +144,64 @@ fn execute(session: &Session, q: &MetricsQuery, src: &[String], from: &str, to: 
 /// Series names by row id.
 type Names = BTreeMap<String, String>;
 
-/// Each row's name: its `NAME: ` prefix, else (when there are several rows)
-/// the metric its `metric=` selector picks, unless another row has that name.
+/// Each named row's name, by row id.
 fn row_names(rows: &[MetricsRow]) -> Names {
-    let mut names: Names = rows
-        .iter()
+    rows.iter()
         .filter_map(|r| Some((r.row_id.clone(), r.name.clone()?)))
-        .collect();
-    if rows.len() < 2 {
-        return names;
-    }
-    let defaults: Vec<(&str, &str)> = rows
-        .iter()
-        .filter(|r| r.name.is_none())
-        .filter_map(|r| Some((r.row_id.as_str(), metric_selector(&r.query)?)))
-        .collect();
-    for &(id, metric) in &defaults {
-        let shared = defaults.iter().filter(|(_, m)| *m == metric).count() > 1
-            || names.values().any(|n| n == metric);
-        if !shared {
-            names.insert(id.to_string(), metric.to_string());
+        .collect()
+}
+
+/// Name native rows: a `NAME: ` prefix, else (when there are several rows) the
+/// metric its `metric=` selector picks if no other row has that name, else the
+/// query itself. A lone unprefixed query stays unnamed, so its series are
+/// labelled by their dimensions as usual.
+fn name_rows(parsed: &[(Option<&str>, &str)]) -> Result<Vec<Option<String>>> {
+    let explicit: Vec<&str> = parsed.iter().filter_map(|(n, _)| *n).collect();
+    for (i, n) in explicit.iter().enumerate() {
+        if explicit[..i].contains(n) {
+            bail!("two queries are named {n}");
         }
     }
-    names
+    if parsed.len() < 2 {
+        return Ok(parsed.iter().map(|(n, _)| n.map(str::to_string)).collect());
+    }
+    let metrics: Vec<Option<&str>> = parsed
+        .iter()
+        .map(|(n, q)| if n.is_none() { metric_selector(q) } else { None })
+        .collect();
+    Ok(parsed
+        .iter()
+        .zip(&metrics)
+        .map(|((n, q), m)| match (n, m) {
+            (Some(n), _) => n.to_string(),
+            (None, Some(m)) if metrics.iter().filter(|o| *o == &Some(*m)).count() == 1 && !explicit.contains(m) => {
+                m.to_string()
+            }
+            _ => q.split_whitespace().collect::<Vec<_>>().join(" "),
+        })
+        .map(Some)
+        .collect())
+}
+
+/// Rewrite `#name` references to the row letters Sumo understands.
+fn resolve_refs(query: &str, ids: &[(String, String)]) -> String {
+    let mut out = String::with_capacity(query.len());
+    let mut rest = query;
+    while let Some(at) = rest.find('#') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let end = after.find(|c: char| !is_name_char(c)).unwrap_or(after.len());
+        let word = &after[..end];
+        out.push('#');
+        out.push_str(ids.iter().find(|(name, _)| name == word).map_or(word, |(_, id)| id));
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || "_-.".contains(c)
 }
 
 /// The value of a query's `metric=` selector, if it has one.
@@ -180,7 +219,7 @@ fn metric_selector(query: &str) -> Option<&str> {
 fn split_name(query: &str) -> (Option<&str>, &str) {
     let query = query.trim();
     if let Some((name, rest)) = query.split_once(':') {
-        let is_name = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || "_-.".contains(c));
+        let is_name = !name.is_empty() && name.chars().all(is_name_char);
         if is_name && rest.starts_with(char::is_whitespace) {
             return (Some(name), rest.trim());
         }
@@ -202,19 +241,19 @@ pub fn run(session: &Session, args: &MetricsArgs, from: &str, to: &str) -> Resul
         }
         // Wide CSV: group points into series (timestamp column + one per series).
         OutputFormat::Csv => {
-            check_query_errors(&value)?;
+            check_query_errors(&value, &names)?;
             let series = collect_series(&value, result_row, &names, q.top, q.rank, cutoff, session);
             write_wide_csv(&series)?;
         }
         // json/jsonl emit flat rows; --top filters to the top series first.
         OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Logfmt => {
-            check_query_errors(&value)?;
+            check_query_errors(&value, &names)?;
             let rows = match q.top {
                 Some(top) => series_to_rows(
                     &collect_series(&value, result_row, &names, Some(top), q.rank, cutoff, session),
                     args.out.limit,
                 ),
-                None => flatten(&value, args.out.limit, result_row),
+                None => flatten(&value, args.out.limit, result_row, &names),
             };
             if rows.is_empty() {
                 session.log("no series parsed from response; try --output raw to inspect it");
@@ -262,7 +301,7 @@ fn chart_lines(
 ) -> Result<(Vec<crate::chart::Line>, Option<String>)> {
     use crate::chart::Line;
 
-    check_query_errors(value)?;
+    check_query_errors(value, names)?;
     let mut series = group_series(value, result_row, names);
     let total = series.len();
     let k = q.top.unwrap_or(default_top);
@@ -296,7 +335,13 @@ fn chart_lines(
 
 /// Surface query errors the API reports in the response body. `errors` is a
 /// list of error objects on failure, or a `{errors: [], id}` wrapper on success.
-fn check_query_errors(value: &Value) -> Result<()> {
+fn check_query_errors(value: &Value, names: &Names) -> Result<()> {
+    let row_of = |e: &Value| {
+        e.get("meta")
+            .and_then(|m| m.get("rowId"))
+            .and_then(Value::as_str)
+            .map(|id| names.get(id).map_or(id, String::as_str).to_string())
+    };
     let list = match value.get("errors") {
         Some(Value::Array(a)) => a.as_slice(),
         Some(Value::Object(o)) => o
@@ -316,8 +361,7 @@ fn check_query_errors(value: &Value) -> Result<()> {
     let empty: Vec<&Value> = list.iter().filter(no_results).collect();
     let list: Vec<&Value> = if !empty.is_empty() && empty.len() < rows {
         for e in &empty {
-            let row = e.get("meta").and_then(|m| m.get("rowId")).and_then(Value::as_str).unwrap_or("?");
-            eprintln!("[sumo] warning: row {row}: no results");
+            eprintln!("[sumo] warning: row {}: no results", row_of(e).unwrap_or("?".into()));
         }
         list.iter().filter(|e| !no_results(e)).collect()
     } else {
@@ -326,15 +370,20 @@ fn check_query_errors(value: &Value) -> Result<()> {
     if list.is_empty() {
         return Ok(());
     }
-    let messages: Vec<&str> = list
+    let messages: Vec<String> = list
         .iter()
         .map(|e| {
             // `meta.cause` carries the full message with a caret at the offending token.
-            e.get("meta")
+            let msg = e
+                .get("meta")
                 .and_then(|m| m.get("cause").or_else(|| m.get("message")))
                 .or_else(|| e.get("message"))
                 .and_then(Value::as_str)
-                .unwrap_or("unknown error")
+                .unwrap_or("unknown error");
+            match row_of(e) {
+                Some(row) => format!("{row}: {msg}"),
+                None => msg.to_string(),
+            }
         })
         .collect();
     bail!("metrics query error:\n{}", messages.join("\n"));
@@ -461,7 +510,7 @@ const NAME_KEY: &str = "_name";
 
 /// Group flattened points into series keyed by their dimensions, sorted by time.
 fn group_series(value: &Value, result_row: Option<&str>, names: &Names) -> Vec<Series> {
-    let rows = flatten(value, usize::MAX, result_row);
+    let rows = flatten(value, usize::MAX, result_row, &Names::new());
     let mut by_key: BTreeMap<ResultRow, Vec<(i64, String)>> = BTreeMap::new();
     for mut row in rows {
         let value = row.remove("value").unwrap_or_default();
@@ -569,19 +618,18 @@ pub fn explain(q: &MetricsQuery) -> Result<()> {
     Ok(())
 }
 
-/// The Sumo rows for a query as `--explain` prints them (`A = ...`, or
-/// `A (rss) = ...` for a named row).
+/// The Sumo rows for a query as `--explain` prints them: `rss = ...` for
+/// native rows, `A = ...` for the rows PromQL is translated into.
 fn sumo_rows(args: &MetricsQuery, src: &[String]) -> Result<Vec<String>> {
-    // Native queries aren't transpiled, so just echo what will be sent.
+    // Native queries aren't transpiled, so just echo them under their names.
     if !args.promql {
         return Ok(assemble(args, src)?
             .into_iter()
             .map(|row| {
                 format!(
-                    "{}{} = {}    [quantize {}]",
-                    row.row_id,
-                    row.name.as_deref().map(|n| format!(" ({n})")).unwrap_or_default(),
-                    row.query,
+                    "{} = {}    [quantize {}]",
+                    row.name.as_deref().unwrap_or(&row.row_id),
+                    row.shown,
                     promql::fmt_duration(Duration::from_millis(row.quantization))
                 )
             })
@@ -633,18 +681,26 @@ fn assemble(args: &MetricsQuery, src: &[String]) -> Result<Vec<MetricsRow>> {
     let explicit = args.quantization.map(|q| q.0);
 
     if !args.promql {
-        return src
+        let parsed: Vec<(Option<&str>, &str)> = src.iter().map(|q| split_name(q)).collect();
+        if parsed.iter().any(|(_, q)| q.is_empty()) {
+            bail!("empty query");
+        }
+        let names = name_rows(&parsed)?;
+        let ids: Vec<(String, String)> = names
             .iter()
             .enumerate()
-            .map(|(i, query)| {
-                let (name, query) = split_name(query);
-                if query.is_empty() {
-                    bail!("empty query");
-                }
+            .filter_map(|(i, n)| Some((n.clone()?, row_id(i).ok()?)))
+            .collect();
+        return parsed
+            .iter()
+            .zip(names)
+            .enumerate()
+            .map(|(i, ((_, query), name))| {
                 Ok(MetricsRow {
                     row_id: row_id(i)?,
-                    name: name.map(str::to_string),
-                    query: query.to_string(),
+                    name,
+                    shown: query.to_string(),
+                    query: resolve_refs(query, &ids),
                     quantization: explicit.unwrap_or(DEFAULT_QUANTIZATION_MS),
                     rollup,
                 })
@@ -662,6 +718,7 @@ fn assemble(args: &MetricsQuery, src: &[String]) -> Result<Vec<MetricsRow>> {
         rows.push(MetricsRow {
             row_id: row_id(rows.len())?,
             name: None,
+            shown: leaf.query.to_string(),
             query: leaf.query.to_string(),
             quantization,
             rollup,
@@ -674,6 +731,7 @@ fn assemble(args: &MetricsQuery, src: &[String]) -> Result<Vec<MetricsRow>> {
         rows.push(MetricsRow {
             row_id: row_id(rows.len())?,
             name: None,
+            shown: t.formula.render_join(&t.along),
             query: t.formula.render_join(&t.along),
             quantization: explicit.unwrap_or_else(|| uniform_quantization(&rows)),
             rollup,
@@ -740,7 +798,7 @@ impl Session {
 /// so this probes the known shapes defensively: `response[]`/`queryResult[]`
 /// rows, `results[]`/`timeSeriesList.timeSeries[]` series, `metric`/
 /// `metricDefinition` dimensions, and `datapoints`/`points` value arrays.
-fn flatten(value: &Value, limit: usize, result_row: Option<&str>) -> Vec<ResultRow> {
+fn flatten(value: &Value, limit: usize, result_row: Option<&str>, names: &Names) -> Vec<ResultRow> {
     let mut out: Vec<ResultRow> = Vec::new();
     let rows = value
         .get("response")
@@ -771,7 +829,7 @@ fn flatten(value: &Value, limit: usize, result_row: Option<&str>) -> Vec<ResultR
             // name, and each dimension as its own key.
             let mut base = ResultRow::new();
             if !row_id.is_empty() {
-                base.insert("rowId".to_string(), row_id.to_string());
+                base.insert("rowId".to_string(), names.get(row_id).map_or(row_id, String::as_str).to_string());
             }
             if let Some(metric) = s.get("metric").or_else(|| s.get("metricDefinition")) {
                 if let Some(name) = metric.get("metric").and_then(Value::as_str) {
@@ -917,14 +975,23 @@ mod tests {
             #[command(flatten)]
             q: MetricsQuery,
         }
-        let q = |qs: &[&str]| {
+        let rows = |qs: &[&str]| {
             use clap::Parser;
             let args = Cmd::parse_from(std::iter::once("x").chain(qs.iter().copied())).q;
-            row_names(&assemble(&args, &args.query).unwrap())
+            assemble(&args, &args.query)
         };
-        let n = q(&["ws: metric=a | max", "metric=b | max", "metric=c x=1", "metric=c x=2", "#A / #B"]);
-        assert_eq!(n.into_iter().collect::<Vec<_>>(), [("A".into(), "ws".into()), ("B".into(), "b".into())]);
-        assert!(q(&["metric=a"]).is_empty());
+        let n = row_names(&rows(&["ws: metric=a | max", "metric=b | max", "metric=c x=1", "metric=c  x=2", "#A / #B"]).unwrap());
+        assert_eq!(
+            n.into_values().collect::<Vec<_>>(),
+            ["ws", "b", "metric=c x=1", "metric=c x=2", "#A / #B"]
+        );
+        assert!(row_names(&rows(&["metric=a"]).unwrap()).is_empty());
+        assert!(rows(&["x: metric=a", "x: metric=b"]).is_err());
+
+        let r = rows(&["rss: metric=a", "metric=b", "#rss / #b * 100", "#A + #nope"]).unwrap();
+        assert_eq!(r[2].query, "#A / #B * 100");
+        assert_eq!(r[2].shown, "#rss / #b * 100");
+        assert_eq!(r[3].query, "#A + #nope");
     }
 
     #[test]
