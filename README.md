@@ -65,6 +65,12 @@ Commands:
 | ------------------- | ------------------------------------------------------------------ |
 | `--kind <K>`        | `auto` (default), `messages`, or `records`.                        |
 | `--timeout <SECS>`  | How long to wait for the job. Default `120`.                       |
+| `--url`             | Print a web-UI link to the search and range instead of running it. |
+| `--ui <URL>`        | Web-UI host for `--url` (`$SUMO_UI`). Default: endpoint with `service.`. |
+
+`--url` needs no credentials. A zoneless `-f`/`-t` is read in `--tz`, as the
+search itself would be. Set `SUMO_UI` to your org's host (e.g.
+`https://octopuscloudprod.de.sumologic.com`) so links open in the right org.
 
 `--kind auto` fetches aggregate **records** if the query aggregates (e.g. ends
 in `| count`), otherwise raw **messages**. For logs, `-o raw` prints each

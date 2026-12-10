@@ -85,6 +85,16 @@ pub struct LogsArgs {
     #[arg(long, default_value_t = 120)]
     pub timeout: u64,
 
+    /// Print a web-UI link that opens this search over the same time range,
+    /// instead of running it. Needs no credentials.
+    #[arg(long)]
+    pub url: bool,
+
+    /// Web-UI host for --url, e.g. https://octopuscloudprod.de.sumologic.com.
+    /// Defaults to the API endpoint with `api.` replaced by `service.`.
+    #[arg(long, env = "SUMO_UI")]
+    pub ui: Option<String>,
+
     #[command(flatten)]
     pub out: OutputArgs,
 

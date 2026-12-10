@@ -42,6 +42,16 @@ pub fn parse_instant(input: &str, now_ms: u128) -> Result<i64> {
     Ok(ts.as_millisecond())
 }
 
+/// Like `parse_instant`, but an ISO-8601 time without a zone is read in `tz`,
+/// as the Search Job API reads it.
+pub fn parse_instant_in(input: &str, now_ms: u128, tz: &str) -> Result<i64> {
+    parse_instant(input, now_ms).or_else(|err| {
+        let dt: jiff::civil::DateTime = input.trim().parse().map_err(|_| err)?;
+        let zoned = dt.in_tz(tz).with_context(|| format!("unknown time zone '{tz}'"))?;
+        Ok(zoned.timestamp().as_millisecond())
+    })
+}
+
 /// A duration in milliseconds, parsed from a `15s`/`1m`/`5m`/`1h`/`1d` string.
 /// Implements `FromStr` so clap validates it at parse time rather than late.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

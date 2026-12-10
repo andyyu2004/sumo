@@ -105,6 +105,42 @@ pub fn run(session: &Session, args: &LogsArgs, from: &str, to: &str) -> Result<(
     Ok(())
 }
 
+/// Print a web-UI link that opens the search over the same time range.
+pub fn print_url(args: &LogsArgs) -> Result<()> {
+    let query = resolve_query(&args.query)?;
+    if query.trim().is_empty() {
+        bail!("empty query");
+    }
+    let c = &args.common;
+    let now_ms = crate::time::now_ms();
+    let from = crate::time::parse_instant_in(&c.from, now_ms, &c.tz).context("invalid --from")?;
+    let to = crate::time::parse_instant_in(&c.to, now_ms, &c.tz).context("invalid --to")?;
+    let ui = match &args.ui {
+        Some(ui) => ui.clone(),
+        None => c.endpoint.replacen("://api.", "://service.", 1),
+    };
+    println!("{}", search_url(&ui, query.trim(), from, to));
+    Ok(())
+}
+
+/// Sumo's `log-search/create` link: query and range in the URL, epoch millis.
+fn search_url(ui: &str, query: &str, from: i64, to: i64) -> String {
+    format!(
+        "{}/log-search/create?query={}&startTime={from}&endTime={to}",
+        ui.trim_end_matches('/'),
+        percent_encode(query)
+    )
+}
+
+fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 /// Poll the job to completion and fetch the results.
 fn drive(session: &Session, job_id: &str, args: &LogsArgs) -> Result<Vec<ResultRow>> {
     let status = session.wait_for_completion(job_id, Duration::from_secs(args.timeout))?;
@@ -244,5 +280,22 @@ impl Session {
             "delete search job",
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_url_encodes_query_and_reads_zoneless_times_in_tz() {
+        let now = 0;
+        let from = crate::time::parse_instant_in("2026-12-10T00:00:00", now, "Pacific/Auckland").unwrap();
+        let to = crate::time::parse_instant_in("2026-12-09T11:05:00Z", now, "Pacific/Auckland").unwrap();
+        assert_eq!(from, 1796814000000);
+        assert_eq!(
+            search_url("https://org.de.sumologic.com/", r#"_sourceCategory=*/events "OOM" | count"#, from, to),
+            "https://org.de.sumologic.com/log-search/create?query=_sourceCategory%3D%2A%2Fevents%20%22OOM%22%20%7C%20count&startTime=1796814000000&endTime=1796814300000"
+        );
     }
 }

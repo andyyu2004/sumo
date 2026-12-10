@@ -27,6 +27,9 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     match &cli.command {
         Command::Logs(args) => {
+            if args.url {
+                return logs::print_url(args);
+            }
             let (session, from, to) = setup(&args.common)?;
             logs::run(&session, args, &from, &to)
         }
