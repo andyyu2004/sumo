@@ -703,11 +703,8 @@ pub fn print_url(session: &Session, args: &MetricsArgs) -> Result<()> {
     let stamp = jiff::Timestamp::now().round(jiff::Unit::Millisecond)?.to_string();
     let body = metrics_search_body(&search_title(&src, &stamp), &rows, from, to);
     let id = session.create_metrics_search(&body)?;
-    let ui = match &args.ui {
-        Some(ui) => ui.clone(),
-        None => c.endpoint.replacen("://api.", "://service.", 1),
-    };
-    println!("{}/metrics-search/{id}", ui.trim_end_matches('/'));
+    let ui = crate::cli::ui_host(args.url.as_deref().unwrap_or_default(), &c.endpoint);
+    println!("{ui}/metrics-search/{id}");
     Ok(())
 }
 

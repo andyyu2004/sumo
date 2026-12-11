@@ -27,7 +27,7 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     match &cli.command {
         Command::Logs(args) => {
-            if args.url {
+            if args.url.is_some() {
                 return logs::print_url(args);
             }
             let (session, from, to) = setup(&args.common)?;
@@ -39,7 +39,7 @@ fn run() -> Result<()> {
                 return metrics::explain(&args.q);
             }
             let (session, from, to) = setup(&args.common)?;
-            if args.url {
+            if args.url.is_some() {
                 return metrics::print_url(&session, args);
             }
             metrics::run(&session, args, &from, &to)

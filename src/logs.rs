@@ -115,10 +115,7 @@ pub fn print_url(args: &LogsArgs) -> Result<()> {
     let now_ms = crate::time::now_ms();
     let from = crate::time::parse_instant_in(&c.from, now_ms, &c.tz).context("invalid --from")?;
     let to = crate::time::parse_instant_in(&c.to, now_ms, &c.tz).context("invalid --to")?;
-    let ui = match &args.ui {
-        Some(ui) => ui.clone(),
-        None => c.endpoint.replacen("://api.", "://service.", 1),
-    };
+    let ui = crate::cli::ui_host(args.url.as_deref().unwrap_or_default(), &c.endpoint);
     println!("{}", search_url(&ui, query.trim(), from, to));
     Ok(())
 }

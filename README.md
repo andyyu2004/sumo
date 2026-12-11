@@ -65,10 +65,10 @@ Commands:
 | ------------------- | ------------------------------------------------------------------ |
 | `--kind <K>`        | `auto` (default), `messages`, or `records`.                        |
 | `--timeout <SECS>`  | How long to wait for the job. Default `120`.                       |
-| `--url`             | Print a web-UI link to the search and range instead of running it. |
-| `--ui <URL>`        | Web-UI host for `--url` (`$SUMO_UI`). Default: endpoint with `service.`. |
+| `--url[=HOST]`      | Print a web-UI link to the search and range instead of running it. HOST is the web-UI host; default `$SUMO_UI`, else the endpoint with `service.`. |
 
-`--url` needs no credentials. A zoneless `-f`/`-t` is read in `--tz`, as the
+`--url` needs no credentials. HOST needs the `=` form (`--url=https://…`), so
+a bare `--url` never swallows the query that follows it. A zoneless `-f`/`-t` is read in `--tz`, as the
 search itself would be. Set `SUMO_UI` to your org's host (e.g.
 `https://octopuscloudprod.de.sumologic.com`) so links open in the right org.
 
@@ -91,8 +91,7 @@ message's `_raw` field.
 | `--top <N>`         | Keep only the N highest-ranked series (charts have many series). |
 | `--rank <R>`        | What `--top` ranks by: `peak` (default), `avg`, `latest`, or `change` (max − min). Charts list series in this order. |
 | `--rollup <R>`      | Rollup used when quantizing: `avg` (default), `sum`, `min`, `max`, `count`. |
-| `--url`             | `metrics` only. Save the rows and range as a metrics search page and print its web-UI link instead of running the query. |
-| `--ui <URL>`        | Web-UI host for `--url` (`$SUMO_UI`). Default: endpoint with `service.`. |
+| `--url[=HOST]`      | `metrics` only. Save the rows and range as a metrics search page and print its web-UI link instead of running the query. HOST as for `logs --url`. |
 
 `--url` saves a new page in your Personal folder on every call (Sumo's API
 can't make an unsaved share link), titled after the queries and the time it was

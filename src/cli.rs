@@ -86,20 +86,31 @@ pub struct LogsArgs {
     pub timeout: u64,
 
     /// Print a web-UI link that opens this search over the same time range,
-    /// instead of running it. Needs no credentials.
-    #[arg(long)]
-    pub url: bool,
-
-    /// Web-UI host for --url, e.g. https://octopuscloudprod.de.sumologic.com.
-    /// Defaults to the API endpoint with `api.` replaced by `service.`.
-    #[arg(long, env = "SUMO_UI")]
-    pub ui: Option<String>,
+    /// instead of running it. Needs no credentials. HOST is the web-UI host,
+    /// e.g. `--url=https://octopuscloudprod.de.sumologic.com`; without it,
+    /// $SUMO_UI, else the API endpoint with `api.` replaced by `service.`.
+    #[arg(long, value_name = "HOST", num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    pub url: Option<String>,
 
     #[command(flatten)]
     pub out: OutputArgs,
 
     #[command(flatten)]
     pub common: Common,
+}
+
+/// The web-UI host for `--url[=HOST]`: HOST, else $SUMO_UI, else the API
+/// endpoint with `api.` replaced by `service.`.
+pub fn ui_host(url: &str, endpoint: &str) -> String {
+    let host = if !url.is_empty() {
+        url.to_string()
+    } else {
+        std::env::var("SUMO_UI")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| endpoint.replacen("://api.", "://service.", 1))
+    };
+    host.trim_end_matches('/').to_string()
 }
 
 /// Flags for commands that print rows.
@@ -125,14 +136,9 @@ pub struct MetricsArgs {
 
     /// Save the rows and time range as a metrics search page in your Personal
     /// folder and print its web-UI link, instead of running the query. Each
-    /// call saves a new page.
-    #[arg(long)]
-    pub url: bool,
-
-    /// Web-UI host for --url, e.g. https://octopuscloudprod.de.sumologic.com.
-    /// Defaults to the API endpoint with `api.` replaced by `service.`.
-    #[arg(long, env = "SUMO_UI")]
-    pub ui: Option<String>,
+    /// call saves a new page. HOST is the web-UI host, as for `logs --url`.
+    #[arg(long, value_name = "HOST", num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    pub url: Option<String>,
 
     #[command(flatten)]
     pub out: OutputArgs,
@@ -290,5 +296,37 @@ impl Rollup {
             Rollup::Max => Some("max"),
             Rollup::Count => Some("count"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn logs(argv: &[&str]) -> LogsArgs {
+        let mut full = vec!["sumo", "logs"];
+        full.extend_from_slice(argv);
+        match Cli::try_parse_from(full).unwrap().command {
+            Command::Logs(args) => args,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn url_takes_a_host_only_with_equals() {
+        let bare = logs(&["--url", "_sourceCategory=x"]);
+        assert_eq!(bare.url.as_deref(), Some(""));
+        assert_eq!(bare.query.as_deref(), Some("_sourceCategory=x"));
+
+        let host = logs(&["--url=https://org.de.sumologic.com", "q"]);
+        assert_eq!(host.url.as_deref(), Some("https://org.de.sumologic.com"));
+        assert_eq!(host.query.as_deref(), Some("q"));
+
+        assert_eq!(logs(&["q"]).url, None);
+    }
+
+    #[test]
+    fn ui_host_prefers_flag_then_endpoint() {
+        assert_eq!(ui_host("https://org.de.sumologic.com/", "https://api.de.sumologic.com"), "https://org.de.sumologic.com");
     }
 }
