@@ -91,6 +91,15 @@ message's `_raw` field.
 | `--top <N>`         | Keep only the N highest-ranked series (charts have many series). |
 | `--rank <R>`        | What `--top` ranks by: `peak` (default), `avg`, `latest`, or `change` (max − min). Charts list series in this order. |
 | `--rollup <R>`      | Rollup used when quantizing: `avg` (default), `sum`, `min`, `max`, `count`. |
+| `--url`             | `metrics` only. Save the rows and range as a metrics search page and print its web-UI link instead of running the query. |
+| `--ui <URL>`        | Web-UI host for `--url` (`$SUMO_UI`). Default: endpoint with `service.`. |
+
+`--url` saves a new page in your Personal folder on every call (Sumo's API
+can't make an unsaved share link), titled after the queries and the time it was
+made, with an absolute time range. It needs credentials. Native rows are saved
+as typed, with `#name` references rewritten to row letters; `-q` isn't saved
+with them, so the UI picks the bucket size. PromQL rows are saved as
+`--explain` prints them.
 
 A native query is sent as a single row, with the bucket size from `-q`
 (default `1m`). Pass several queries to send several rows (A, B, …) and get

@@ -123,6 +123,17 @@ pub struct MetricsArgs {
     #[arg(long)]
     pub explain: bool,
 
+    /// Save the rows and time range as a metrics search page in your Personal
+    /// folder and print its web-UI link, instead of running the query. Each
+    /// call saves a new page.
+    #[arg(long)]
+    pub url: bool,
+
+    /// Web-UI host for --url, e.g. https://octopuscloudprod.de.sumologic.com.
+    /// Defaults to the API endpoint with `api.` replaced by `service.`.
+    #[arg(long, env = "SUMO_UI")]
+    pub ui: Option<String>,
+
     #[command(flatten)]
     pub out: OutputArgs,
 

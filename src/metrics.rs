@@ -6,7 +6,7 @@ use std::io::{IsTerminal, Read};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cli::{ChartArgs, MetricsArgs, MetricsQuery, OutputFormat, Rank};
@@ -73,6 +73,14 @@ impl TimeRange {
 }
 
 impl TimeBoundary {
+    fn epoch(millis: i64) -> Self {
+        TimeBoundary {
+            kind: "EpochTimeRangeBoundary",
+            epoch_millis: Some(millis),
+            iso8601_time: None,
+        }
+    }
+
     /// Epoch-millis strings become an epoch boundary; anything else (an
     /// ISO-8601 timestamp) becomes an ISO boundary.
     fn from_time(t: &str) -> Self {
@@ -644,6 +652,14 @@ fn sumo_rows(args: &MetricsQuery, src: &[String]) -> Result<Vec<String>> {
             .collect());
     }
 
+    Ok(promql_ui_rows(args, src)?
+        .into_iter()
+        .map(|(id, query)| format!("{id} = {query}"))
+        .collect())
+}
+
+/// The rows PromQL is translated into, by row letter, as the Sumo UI takes them.
+fn promql_ui_rows(args: &MetricsQuery, src: &[String]) -> Result<Vec<(char, String)>> {
     let t = promql::transpile(promql_source(src)?)?;
     let using = args.rollup.as_quantize_using();
     let explicit = args.quantization.map(|q| q.0);
@@ -654,23 +670,111 @@ fn sumo_rows(args: &MetricsQuery, src: &[String]) -> Result<Vec<String>> {
             .or_else(|| leaf.range.map(|d| d.as_millis() as u64))
             .unwrap_or(DEFAULT_QUANTIZATION_MS);
         let interval = promql::fmt_duration(Duration::from_millis(ms));
-        out.push(format!(
-            "{} = {}",
-            crate::sumoql::row_letter(i),
-            leaf.query.to_ui(&interval, using)
-        ));
+        out.push((crate::sumoql::row_letter(i), leaf.query.to_ui(&interval, using)));
     }
     // The join row references already-quantized rows and has no selector of its
     // own, so it takes no quantize operator — but it does take `along` to match
     // series by label instead of cross-joining.
     if t.formula.as_bare_row().is_none() {
-        out.push(format!(
-            "{} = {}",
-            crate::sumoql::row_letter(t.rows.len()),
-            t.formula.render_join(&t.along)
-        ));
+        out.push((crate::sumoql::row_letter(t.rows.len()), t.formula.render_join(&t.along)));
     }
     Ok(out)
+}
+
+/// `sumo metrics --url`: save the rows as a metrics search page and print its link.
+pub fn print_url(session: &Session, args: &MetricsArgs) -> Result<()> {
+    let q = &args.q;
+    let src = read_query(&q.query)?;
+    let rows: Vec<(String, String)> = if q.promql {
+        promql_ui_rows(q, &src)?
+            .into_iter()
+            .map(|(id, query)| (id.to_string(), query))
+            .collect()
+    } else {
+        assemble(q, &src)?.into_iter().map(|r| (r.row_id, r.query)).collect()
+    };
+    if rows.is_empty() {
+        bail!("no metrics query: pass one as an argument or on stdin");
+    }
+    let c = &args.common;
+    let now_ms = crate::time::now_ms();
+    let from = crate::time::parse_instant_in(&c.from, now_ms, &c.tz).context("invalid --from")?;
+    let to = crate::time::parse_instant_in(&c.to, now_ms, &c.tz).context("invalid --to")?;
+    let stamp = jiff::Timestamp::now().round(jiff::Unit::Millisecond)?.to_string();
+    let body = metrics_search_body(&search_title(&src, &stamp), &rows, from, to);
+    let id = session.create_metrics_search(&body)?;
+    let ui = match &args.ui {
+        Some(ui) => ui.clone(),
+        None => c.endpoint.replacen("://api.", "://service.", 1),
+    };
+    println!("{}/metrics-search/{id}", ui.trim_end_matches('/'));
+    Ok(())
+}
+
+/// Page title: the queries as typed, whitespace collapsed, then ` @ <stamp>`,
+/// within Sumo's 255 chars. Sumo refuses a second page with the same title in a
+/// folder, so the stamp keeps each one distinct.
+fn search_title(src: &[String], stamp: &str) -> String {
+    let suffix = format!(" @ {stamp}");
+    let room = 255usize.saturating_sub(suffix.chars().count());
+    let queries = src
+        .iter()
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join(" ; ");
+    let mut title: String = if queries.chars().count() <= room {
+        queries
+    } else {
+        let mut cut: String = queries.chars().take(room.saturating_sub(1)).collect();
+        cut.push('…');
+        cut
+    };
+    title.push_str(&suffix);
+    title
+}
+
+/// Request body for `POST /api/v2/metricsSearches`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MetricsSearchRequest {
+    title: String,
+    time_range: TimeRange,
+    queries: Vec<MetricsSearchQuery>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MetricsSearchQuery {
+    query_key: String,
+    query_type: &'static str,
+    metrics_query_mode: &'static str,
+    query_string: String,
+}
+
+/// The part of the `POST /api/v2/metricsSearches` response we use.
+#[derive(Debug, Deserialize)]
+struct MetricsSearchCreated {
+    id: String,
+}
+
+fn metrics_search_body(title: &str, rows: &[(String, String)], from: i64, to: i64) -> MetricsSearchRequest {
+    MetricsSearchRequest {
+        title: title.to_string(),
+        time_range: TimeRange {
+            kind: "BeginBoundedTimeRange",
+            from: TimeBoundary::epoch(from),
+            to: Some(TimeBoundary::epoch(to)),
+        },
+        queries: rows
+            .iter()
+            .map(|(id, query)| MetricsSearchQuery {
+                query_key: id.clone(),
+                query_type: "Metrics",
+                metrics_query_mode: "Advanced",
+                query_string: query.clone(),
+            })
+            .collect(),
+    }
 }
 
 /// The single PromQL query; --promql doesn't take several.
@@ -795,6 +899,20 @@ impl Session {
             "run metrics query",
         )?;
         resp.json().context("invalid metrics-query response")
+    }
+
+    /// Save a metrics search page; returns its id.
+    fn create_metrics_search(&self, body: &MetricsSearchRequest) -> Result<String> {
+        let url = format!("{}/api/v2/metricsSearches", self.base);
+        let resp = self.send(
+            self.client
+                .post(url)
+                .header("Content-Type", "application/json")
+                .json(body),
+            "save metrics search",
+        )?;
+        let created: MetricsSearchCreated = resp.json().context("invalid metrics-search response")?;
+        Ok(created.id)
     }
 }
 
@@ -939,6 +1057,37 @@ mod tests {
         ];
         apply_top(&mut s, k, rank, i64::MAX);
         s.iter().map(|s| s.dims["pod"].clone()).collect()
+    }
+
+    #[test]
+    fn metrics_search_body_has_rows_and_absolute_range() {
+        let rows = vec![
+            ("A".to_string(), "metric=rss | avg".to_string()),
+            ("B".to_string(), "#A / 2".to_string()),
+        ];
+        assert_eq!(
+            serde_json::to_value(metrics_search_body("t", &rows, 1000, 2000)).unwrap(),
+            serde_json::json!({
+                "title": "t",
+                "timeRange": {
+                    "type": "BeginBoundedTimeRange",
+                    "from": { "type": "EpochTimeRangeBoundary", "epochMillis": 1000 },
+                    "to": { "type": "EpochTimeRangeBoundary", "epochMillis": 2000 },
+                },
+                "queries": [
+                    { "queryKey": "A", "queryType": "Metrics", "metricsQueryMode": "Advanced", "queryString": "metric=rss | avg" },
+                    { "queryKey": "B", "queryType": "Metrics", "metricsQueryMode": "Advanced", "queryString": "#A / 2" },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn search_title_caps_at_255_chars() {
+        assert_eq!(search_title(&["a  b".into(), "c".into()], "T"), "a b ; c @ T");
+        let long = search_title(&["x".repeat(300)], "2026-12-11T04:20:31.123Z");
+        assert_eq!(long.chars().count(), 255);
+        assert!(long.ends_with("x… @ 2026-12-11T04:20:31.123Z"));
     }
 
     #[test]

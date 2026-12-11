@@ -39,6 +39,9 @@ fn run() -> Result<()> {
                 return metrics::explain(&args.q);
             }
             let (session, from, to) = setup(&args.common)?;
+            if args.url {
+                return metrics::print_url(&session, args);
+            }
             metrics::run(&session, args, &from, &to)
         }
         Command::Chart(args) => {
