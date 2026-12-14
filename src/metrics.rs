@@ -681,7 +681,7 @@ fn promql_ui_rows(args: &MetricsQuery, src: &[String]) -> Result<Vec<(char, Stri
     Ok(out)
 }
 
-/// `sumo metrics --url`: save the rows as a metrics search page and print its link.
+/// `sumo metrics --url`: make a share short code for the rows and print its link.
 pub fn print_url(session: &Session, args: &MetricsArgs) -> Result<()> {
     let q = &args.q;
     let src = read_query(&q.query)?;
@@ -702,9 +702,9 @@ pub fn print_url(session: &Session, args: &MetricsArgs) -> Result<()> {
     let to = crate::time::parse_instant_in(&c.to, now_ms, &c.tz).context("invalid --to")?;
     let stamp = jiff::Timestamp::now().round(jiff::Unit::Millisecond)?.to_string();
     let body = metrics_search_body(&search_title(&src, &stamp), &rows, from, to);
-    let id = session.create_metrics_search(&body)?;
+    let code = session.create_metrics_short_code(&body)?;
     let ui = crate::cli::ui_host(args.url.as_deref().unwrap_or_default(), &c.endpoint);
-    println!("{ui}/metrics-search/{id}");
+    println!("{ui}/metrics-search/{code}");
     Ok(())
 }
 
@@ -730,13 +730,15 @@ fn search_title(src: &[String], stamp: &str) -> String {
     title
 }
 
-/// Request body for `POST /api/v2/metricsSearches`.
+/// Request body for `POST /api/v2/metricsSearches/shortCodes`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MetricsSearchRequest {
     title: String,
+    description: Option<String>,
     time_range: TimeRange,
     queries: Vec<MetricsSearchQuery>,
+    visual_settings: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -745,18 +747,20 @@ struct MetricsSearchQuery {
     query_key: String,
     query_type: &'static str,
     metrics_query_mode: &'static str,
+    metrics_query_data: Option<Value>,
     query_string: String,
 }
 
-/// The part of the `POST /api/v2/metricsSearches` response we use.
+/// The part of the `POST /api/v2/metricsSearches/shortCodes` response we use.
 #[derive(Debug, Deserialize)]
-struct MetricsSearchCreated {
-    id: String,
+struct MetricsShortCode {
+    code: String,
 }
 
 fn metrics_search_body(title: &str, rows: &[(String, String)], from: i64, to: i64) -> MetricsSearchRequest {
     MetricsSearchRequest {
         title: title.to_string(),
+        description: None,
         time_range: TimeRange {
             kind: "BeginBoundedTimeRange",
             from: TimeBoundary::epoch(from),
@@ -768,9 +772,11 @@ fn metrics_search_body(title: &str, rows: &[(String, String)], from: i64, to: i6
                 query_key: id.clone(),
                 query_type: "Metrics",
                 metrics_query_mode: "Advanced",
+                metrics_query_data: None,
                 query_string: query.clone(),
             })
             .collect(),
+        visual_settings: "{}",
     }
 }
 
@@ -898,18 +904,18 @@ impl Session {
         resp.json().context("invalid metrics-query response")
     }
 
-    /// Save a metrics search page; returns its id.
-    fn create_metrics_search(&self, body: &MetricsSearchRequest) -> Result<String> {
-        let url = format!("{}/api/v2/metricsSearches", self.base);
+    /// Make a metrics search share link; returns its short code.
+    fn create_metrics_short_code(&self, body: &MetricsSearchRequest) -> Result<String> {
+        let url = format!("{}/api/v2/metricsSearches/shortCodes", self.base);
         let resp = self.send(
             self.client
                 .post(url)
                 .header("Content-Type", "application/json")
                 .json(body),
-            "save metrics search",
+            "make metrics share link",
         )?;
-        let created: MetricsSearchCreated = resp.json().context("invalid metrics-search response")?;
-        Ok(created.id)
+        let created: MetricsShortCode = resp.json().context("invalid metrics short-code response")?;
+        Ok(created.code)
     }
 }
 
@@ -1066,15 +1072,17 @@ mod tests {
             serde_json::to_value(metrics_search_body("t", &rows, 1000, 2000)).unwrap(),
             serde_json::json!({
                 "title": "t",
+                "description": null,
                 "timeRange": {
                     "type": "BeginBoundedTimeRange",
                     "from": { "type": "EpochTimeRangeBoundary", "epochMillis": 1000 },
                     "to": { "type": "EpochTimeRangeBoundary", "epochMillis": 2000 },
                 },
                 "queries": [
-                    { "queryKey": "A", "queryType": "Metrics", "metricsQueryMode": "Advanced", "queryString": "metric=rss | avg" },
-                    { "queryKey": "B", "queryType": "Metrics", "metricsQueryMode": "Advanced", "queryString": "#A / 2" },
+                    { "queryKey": "A", "queryType": "Metrics", "metricsQueryMode": "Advanced", "metricsQueryData": null, "queryString": "metric=rss | avg" },
+                    { "queryKey": "B", "queryType": "Metrics", "metricsQueryMode": "Advanced", "metricsQueryData": null, "queryString": "#A / 2" },
                 ],
+                "visualSettings": "{}",
             })
         );
     }

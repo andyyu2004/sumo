@@ -134,9 +134,9 @@ pub struct MetricsArgs {
     #[arg(long)]
     pub explain: bool,
 
-    /// Save the rows and time range as a metrics search page in your Personal
-    /// folder and print its web-UI link, instead of running the query. Each
-    /// call saves a new page. HOST is the web-UI host, as for `logs --url`.
+    /// Make a share link for the rows and time range and print it, instead of
+    /// running the query. Nothing is saved in your Personal folder. HOST is the
+    /// web-UI host, as for `logs --url`.
     #[arg(long, value_name = "HOST", num_args = 0..=1, require_equals = true, default_missing_value = "")]
     pub url: Option<String>,
 

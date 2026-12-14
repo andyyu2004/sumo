@@ -91,13 +91,13 @@ message's `_raw` field.
 | `--top <N>`         | Keep only the N highest-ranked series (charts have many series). |
 | `--rank <R>`        | What `--top` ranks by: `peak` (default), `avg`, `latest`, or `change` (max − min). Charts list series in this order. |
 | `--rollup <R>`      | Rollup used when quantizing: `avg` (default), `sum`, `min`, `max`, `count`. |
-| `--url[=HOST]`      | `metrics` only. Save the rows and range as a metrics search page and print its web-UI link instead of running the query. HOST as for `logs --url`. |
+| `--url[=HOST]`      | `metrics` only. Make a share link for the rows and range and print it instead of running the query. HOST as for `logs --url`. |
 
-`--url` saves a new page in your Personal folder on every call (Sumo's API
-can't make an unsaved share link), titled after the queries and the time it was
-made, with an absolute time range. It needs credentials. Native rows are saved
-as typed, with `#name` references rewritten to row letters; `-q` isn't saved
-with them, so the UI picks the bucket size. PromQL rows are saved as
+`--url` makes a share short code, as the UI's Share button does, so nothing is
+saved in your Personal folder. The search is titled after the queries and the
+time it was made, with an absolute time range. It needs credentials. Native
+rows are saved as typed, with `#name` references rewritten to row letters; `-q`
+isn't saved with them, so the UI picks the bucket size. PromQL rows are saved as
 `--explain` prints them.
 
 A native query is sent as a single row, with the bucket size from `-q`
